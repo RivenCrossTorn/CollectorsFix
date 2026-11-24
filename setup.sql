@@ -181,3 +181,9 @@ notify pgrst, 'reload schema';
 do $$ begin
   alter publication supabase_realtime add table public.profiles;
 exception when duplicate_object then null; end $$;
+
+-- Added later: every other money movement (rehab, bounties, missions, crimes, wages, points, stocks…)
+alter table public.events drop constraint if exists events_kind_check;
+alter table public.events add constraint events_kind_check check (kind in
+  ('bazaar_sale','im_sale','receive','mug','im_buy','bazaar_buy','abroad_buy','shop_buy','money_send','money_receive','cash_in','cash_out'));
+notify pgrst, 'reload schema';

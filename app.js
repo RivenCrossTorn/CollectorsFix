@@ -141,6 +141,30 @@ function parseLog(hash, e, ids, me, names) {
   return rows;
 }
 
+/* Generic money log (rehab, bounties, missions, crimes, wages, points, stocks…).
+   item_name keeps "category::label" so the statement can show both without extra columns. */
+function parseCash(e, kind, me, names) {
+  const d = e.data || {}, title = e.details?.title || e.title || "Money", cat = e.details?.category || "";
+  const num = v => Number(String(v ?? "").replace(/,/g, "")) || 0;
+  let amt = 0;
+  for (const k of ["cost_total", "total_cost", "cost", "money_gained", "money_lost", "money_mugged", "money", "worth", "pay", "wage", "winnings", "reward", "payout", "value", "bounty_reward"]) {
+    if (d[k] != null && num(d[k])) { amt = num(d[k]); break; }
+  }
+  if (!amt && !/^stock/i.test(title) && d.amount != null) amt = num(d.amount);
+  if (/^stock sell/i.test(title) && d.fees) amt -= num(d.fees);
+  if (!amt) return null;
+  const itemId = d.item ?? (Array.isArray(d.items) && d.items[0] ? (d.items[0].id ?? d.items[0].item) : null);
+  const bits = [];
+  if (itemId != null && names[itemId]) bits.push(names[itemId].name);
+  if (d.crime_action) bits.push(d.crime_action);
+  if (d.target) bits.push(`player #${d.target}`);
+  if (d.reason) bits.push(String(d.reason).replace(/<[^>]+>/g, "").replace(/^\s*:\s*/, "").trim());
+  const other = d.sender ?? d.receiver ?? d.target ?? d.attacker ?? d.user ?? null;
+  return { id: `${e.id ?? e.hash ?? title + e.timestamp}:c`, account_id: me, kind, ts: +e.timestamp,
+    item_id: null, item_name: `${cat}::${title}${bits.length ? " · " + bits.join(" · ") : ""}`.slice(0, 300),
+    qty: 0, gross: Math.abs(amt), fee: 0, net: Math.abs(amt), counterparty_id: other != null && /^\d+$/.test(String(other)) ? +other : null, raw: e };
+}
+
 /* ---------------- Sync ---------------- */
 async function sync(statusEl) {
   const say = (m, c) => { if (statusEl) { statusEl.textContent = m; statusEl.className = "status" + (c ? " " + c : ""); } };
@@ -165,7 +189,7 @@ async function sync(statusEl) {
   const { data: prof } = await sb.from("profiles").select("*").eq("user_id", session.user.id).maybeSingle();
   const trackStart = Number(state.settings.tracking_start) || (nowTs() - 3 * 86400);
   let from = Math.max(trackStart, (prof?.torn_id === me ? prof.last_log_ts : 0) - 120);
-  const backfillKey = "cf_backfill_money3_" + me;
+  const backfillKey = "cf_backfill_money4_" + me;
   if (!LS.get(backfillKey)) from = trackStart; // first sync since the Money tab: read purchases and transfers from the start
   const to = nowTs();
 
@@ -188,11 +212,35 @@ async function sync(statusEl) {
   }
   const rows = [];
   for (const [h, e] of all) rows.push(...parseLog(h, e, ids, me, names));
+  // Every other money movement: Torn's "Money outgoing" (14) and "Money incoming" (17) log categories.
+  const known = new Set(Object.values(ids).flat().map(Number));
+  let cashCount = 0, cashWarn = "";
+  for (const [cat, kind] of [[14, "cash_out"], [17, "cash_in"]]) {
+    let upper = to;
+    try {
+      for (let page = 0; page < 40; page++) {
+        const j = await torn("/v2/user/log", { cat, from, to: upper, limit: 100 });
+        const list = Array.isArray(j.log) ? j.log : Object.values(j.log || {});
+        for (const e of list) {
+          const typeId = +(e.details?.id ?? e.log);
+          if (known.has(typeId)) continue; // already read above with full detail
+          const row = parseCash(e, kind, me, names);
+          if (row) { rows.push(row); cashCount++; }
+        }
+        say(`Reading money logs… ${cashCount}`);
+        if (list.length < 100) break;
+        const oldest = Math.min(...list.map(e => +e.timestamp));
+        if (!(oldest > from) || oldest >= upper) break;
+        upper = oldest - 1;
+      }
+    } catch (e) { cashWarn = "other money logs: " + e.message; }
+  }
   const cnt = k => rows.filter(r => k.includes(r.kind)).length;
-  const readNote = `read ${cnt(["bazaar_sale", "im_sale"])} sales, ${cnt(["im_buy", "bazaar_buy", "abroad_buy", "shop_buy"])} purchases, ${cnt(["money_send", "money_receive"])} money transfers, ${cnt(["receive"])} items received`;
+  const readNote = `read ${cnt(["bazaar_sale", "im_sale"])} sales, ${cnt(["im_buy", "bazaar_buy", "abroad_buy", "shop_buy"])} purchases, ${cnt(["money_send", "money_receive"])} money transfers, ${cnt(["cash_in", "cash_out"])} other money moves, ${cnt(["receive"])} items received`;
+  if (cashWarn) warnings.push(cashWarn);
   for (let i = 0; i < rows.length; i += 200) {
     const { error } = await sb.from("events").upsert(rows.slice(i, i + 200), { onConflict: "id", ignoreDuplicates: true });
-    if (error) throw new Error("Saving events: " + error.message + (/kind_check/.test(error.message) ? " — run the new SQL for the Money tab in Supabase" : ""));
+    if (error) throw new Error("Saving events: " + error.message + (/kind_check/.test(error.message) ? " — run the newest SQL for the Money tab in Supabase" : ""));
   }
 
   LS.set(backfillKey, "1");
@@ -616,6 +664,13 @@ function statementRows() {
         const internal = isTeam(e.counterparty_id);
         out.push({ ...base, dir: "in", internal, what: internal ? `Moved from ${who(e.counterparty_id)}` : `Received from ${who(e.counterparty_id)}`, tag: internal ? "Internal" : "Transfer", method: "Sent money" }); break;
       }
+      case "cash_in": case "cash_out": {
+        const [cat, label] = String(e.item_name || "").includes("::") ? e.item_name.split("::") : ["", e.item_name || "Money"];
+        const stocks = /^stock (buy|sell)/i.test(label);
+        out.push({ ...base, dir: e.kind === "cash_in" ? "in" : "out", internal: stocks,
+          what: stocks ? (e.kind === "cash_out" ? `Moved into stocks · ${label.replace(/^stock buy\s*·?\s*/i, "")}` : `Taken out of stocks · ${label.replace(/^stock sell\s*·?\s*/i, "")}`).replace(/ · $/, "") : label,
+          tag: stocks ? "Stocks" : (cat || "Other"), method: cat || "Torn" }); break;
+      }
     }
   }
   for (const r of state.rentLog || []) out.push({ ts: Math.floor(new Date(r.paid_at).getTime() / 1000), dir: "out", what: "Rent", tag: "Rent", method: "Rent", amount: Number(r.amount), account: r.paid_by || "", note: "marked on the Rent tab" });
@@ -674,7 +729,7 @@ function viewMoney() {
         <div class="row">
           <select id="fPeriod" aria-label="Period">${[["today", "Today"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["all", "Everything"]].map(([v, l]) => `<option value="${v}" ${moneyFilter.period === v ? "selected" : ""}>${l}</option>`).join("")}</select>
           <select id="fDir" aria-label="Direction">${[["all", "In and out"], ["in", "Money in"], ["out", "Money out"]].map(([v, l]) => `<option value="${v}" ${moneyFilter.dir === v ? "selected" : ""}>${l}</option>`).join("")}</select>
-          <label class="check" for="fInt" style="display:flex;align-items:center;gap:6px;text-transform:none;letter-spacing:0;font:13px var(--f-body);color:var(--fg)"><input id="fInt" type="checkbox" ${moneyFilter.internal ? "checked" : ""}> show moves between your accounts</label>
+          <label class="check" for="fInt" style="display:flex;align-items:center;gap:6px;text-transform:none;letter-spacing:0;font:13px var(--f-body);color:var(--fg)"><input id="fInt" type="checkbox" ${moneyFilter.internal ? "checked" : ""}> show moves between your accounts and into/out of stocks</label>
         </div>
       </div>
       <div class="drawers" style="margin-bottom:14px">
@@ -697,7 +752,7 @@ function viewMoney() {
             ${r.manual ? `<button class="ghost small" data-del="${r.manual}" type="button" aria-label="Delete entry">✕</button>` : `<span class="spacer"></span>`}
           </div>`).join("")}`;
       }).join("") : `<div class="empty">Nothing in this period. Sync to read purchases and sales, or add an entry above.</div>`}</div>
-      <p class="note" style="margin-top:10px">Sales and purchases come from the Torn logs of every synced account. Money moved between RivenCross and BellaTricks is hidden by default because it stays inside Collector's Fix. Your wallets and stocks above already reflect everything here.</p>
+      <p class="note" style="margin-top:10px">Sales and purchases come from the Torn logs of every synced account. Money moved between RivenCross and BellaTricks, and money moved into or out of stocks, is hidden by default because it stays yours. Your wallets and stocks above already reflect everything here.</p>
     </section>`);
 
   const pick = () => { moneyFilter = { period: document.getElementById("fPeriod").value, dir: document.getElementById("fDir").value, internal: document.getElementById("fInt").checked }; render(); };
