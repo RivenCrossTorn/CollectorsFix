@@ -107,6 +107,14 @@ h3{margin:0;font:600 20px var(--f-title)}
 a.more{color:var(--accent);font-size:13px;text-decoration:none}
 .head{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
 .list{display:grid;margin-top:10px}
+.thumb{width:38px;height:38px;border-radius:9px;background:#0b1015;border:1px solid var(--line);display:grid;place-items:center;position:relative;flex:none}
+.thumb img{width:34px;height:auto;max-height:30px;object-fit:contain}
+.thumb .dir{position:absolute;right:-5px;bottom:-5px;width:17px;height:17px;border-radius:50%;display:grid;place-items:center;font-size:10px;font-weight:700;border:2px solid var(--card)}
+.thumb .dir.in{background:var(--in);color:var(--bg)} .thumb .dir.out{background:var(--out);color:var(--bg)}
+.thumb .fb{display:none;font-size:14px}
+.thumb.noimg img{display:none} .thumb.noimg .fb{display:block}
+.item{grid-template-columns:38px minmax(0,1fr) auto!important}
+.goalrow{display:flex;align-items:center;gap:12px}
 .item{display:grid;grid-template-columns:30px minmax(0,1fr) auto;gap:12px;align-items:center;padding:11px 0;border-bottom:1px solid var(--line)}
 .item:last-child{border-bottom:0}
 .ic{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-size:14px}
@@ -209,17 +217,17 @@ a.more{color:var(--accent);font-size:13px;text-decoration:none}
           </svg>
           <div><div class="num">$12,000,000</div><p>Due in 1 d 14 h · covered</p></div>
         </div>
-        <div class="owed"><div><div class="label">Stock goal · by 20 Dec</div><div class="num" style="color:var(--text)">Xanax 12 / 20</div></div><a class="more" href="#">All goals →</a></div>
+        <div class="owed"><div class="goalrow"><span class="thumb"><img src="https://www.torn.com/images/items/206/large.png" alt="Xanax" loading="lazy" onerror="this.parentNode.classList.add('noimg')"><span class="fb">•</span></span><div><div class="label">Stock goal · by 20 Dec</div><div class="num" style="color:var(--text)">Xanax 12 / 20</div></div></div><a class="more" href="#">All goals →</a></div>
       </section>
 
       <section class="card">
         <div class="head"><h3>Latest activity</h3><a class="more" href="#">Full statement →</a></div>
         <div class="list">
-          <div class="item in"><span class="ic in">↑</span><div><b>Sold 12× Lion Plushie</b><span class="meta">Display / bazaar · BellaTricks · 15:42</span></div><span class="amt in">+$714,936</span></div>
-          <div class="item out"><span class="ic out">↓</span><div><b>Bought 18× Tribulus Omanense</b><span class="meta">Shop abroad · RivenCross · 15:10</span></div><span class="amt out">−$108,000</span></div>
-          <div class="item in"><span class="ic in">↑</span><div><b>Missions complete</b><span class="meta">Missions · RivenCross · 14:55</span></div><span class="amt in">+$5,800,000</span></div>
-          <div class="item out"><span class="ic out">↓</span><div><b>Rehab</b><span class="meta">Travel · RivenCross · 13:20</span></div><span class="amt out">−$750,000</span></div>
-          <div class="item in"><span class="ic in">↑</span><div><b>Sold 4× Xanax</b><span class="meta">Item Market · BellaTricks · 12:02</span></div><span class="amt in">+$3,145,064</span></div>
+          <div class="item in"><span class="thumb"><img src="https://www.torn.com/images/items/281/large.png" alt="Lion Plushie" loading="lazy" onerror="this.parentNode.classList.add('noimg')"><span class="fb">↑</span><span class="dir in">↑</span></span><div><b>Sold 12× Lion Plushie</b><span class="meta">Display / bazaar · BellaTricks · 15:42</span></div><span class="amt in">+$714,936</span></div>
+          <div class="item out"><span class="thumb"><img src="https://www.torn.com/images/items/385/large.png" alt="Tribulus Omanense" loading="lazy" onerror="this.parentNode.classList.add('noimg')"><span class="fb">↓</span><span class="dir out">↓</span></span><div><b>Bought 18× Tribulus Omanense</b><span class="meta">Shop abroad · RivenCross · 15:10</span></div><span class="amt out">−$108,000</span></div>
+          <div class="item in"><span class="thumb"><span class="fb" style="display:block;color:var(--in)">↑</span></span><div><b>Missions complete</b><span class="meta">Missions · RivenCross · 14:55</span></div><span class="amt in">+$5,800,000</span></div>
+          <div class="item out"><span class="thumb"><span class="fb" style="display:block;color:var(--out)">↓</span></span><div><b>Rehab</b><span class="meta">Travel · RivenCross · 13:20</span></div><span class="amt out">−$750,000</span></div>
+          <div class="item in"><span class="thumb"><img src="https://www.torn.com/images/items/206/large.png" alt="Xanax" loading="lazy" onerror="this.parentNode.classList.add('noimg')"><span class="fb">↑</span><span class="dir in">↑</span></span><div><b>Sold 4× Xanax</b><span class="meta">Item Market · BellaTricks · 12:02</span></div><span class="amt in">+$3,145,064</span></div>
         </div>
       </section>
     </div>
