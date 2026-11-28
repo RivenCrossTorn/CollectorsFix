@@ -225,15 +225,19 @@ a.more{color:var(--accent);font-size:13px;text-decoration:none}
 <script>
 (() => {
   const c = document.getElementById("topo"), x = c.getContext("2d");
-  function draw() {
-    const rgb = getComputedStyle(document.body).getPropertyValue("--contour").trim() || "201,162,74";
-    const light = document.body.dataset.palette === "parchment";
-    const w = c.width = innerWidth * devicePixelRatio, h = c.height = innerHeight * devicePixelRatio;
+  // Slow drift: the field shifts a little every frame, so the contour lines flow like a living map.
+  const dpr = Math.min(devicePixelRatio || 1, 1.5);
+  let rgb = "201,162,74", light = false, w = 0, h = 0;
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  function size() { w = c.width = Math.round(innerWidth * dpr); h = c.height = Math.round(innerHeight * dpr); }
+  function colours() { rgb = getComputedStyle(document.body).getPropertyValue("--contour").trim() || rgb; light = document.body.dataset.palette === "parchment"; }
+  function draw(time = 0) {
+    const t = time / 1000;
     x.clearRect(0, 0, w, h);
-    const s = 18 * devicePixelRatio, cols = Math.ceil(w / s) + 1, rows = Math.ceil(h / s) + 1;
-    const f = (i, j) => Math.sin(i * .11) * Math.cos(j * .09) + Math.sin((i + j) * .05) * .8 + Math.cos(i * .031 - j * .047) * .9;
+    const s = 20 * dpr, cols = Math.ceil(w / s) + 1, rows = Math.ceil(h / s) + 1;
+    const f = (i, j) => Math.sin(i * .11 + t * .07) * Math.cos(j * .09 - t * .05) + Math.sin((i + j) * .05 + t * .04) * .8 + Math.cos(i * .031 - j * .047 - t * .03) * .9;
     const g = []; for (let j = 0; j < rows; j++) { g.push([]); for (let i = 0; i < cols; i++) g[j].push(f(i, j)); }
-    x.lineWidth = devicePixelRatio;
+    x.lineWidth = dpr;
     for (let lv = -2.4; lv <= 2.4; lv += .3) {
       const major = Math.abs(lv % 1.2) < .01;
       x.strokeStyle = `rgba(${rgb},${light ? (major ? .16 : .08) : (major ? .12 : .055)})`;
@@ -253,12 +257,20 @@ a.more{color:var(--accent);font-size:13px;text-decoration:none}
     document.body.dataset.palette = p;
     document.querySelectorAll(".palettes button").forEach(b => b.setAttribute("aria-pressed", b.dataset.p === p ? "true" : "false"));
     try { localStorage.setItem("atlas_palette", p); } catch {}
-    draw();
+    colours(); if (still.matches) draw(0);
   };
   document.querySelectorAll(".palettes button").forEach(b => b.onclick = () => set(b.dataset.p));
+  size();
   let saved = null; try { saved = localStorage.getItem("atlas_palette"); } catch {}
   set(saved || "brass");
-  let t; addEventListener("resize", () => { clearTimeout(t); t = setTimeout(draw, 150); });
+  // ~24 frames a second is plenty for a slow drift and keeps laptops cool; stops while the tab is hidden.
+  let last = 0;
+  function loop(now) {
+    if (!still.matches && !document.hidden && now - last > 42) { draw(now); last = now; }
+    requestAnimationFrame(loop);
+  }
+  draw(0); requestAnimationFrame(loop);
+  let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { size(); draw(performance.now()); }, 150); });
 })();
 </script>
 </body>
