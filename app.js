@@ -1,6 +1,6 @@
-/* Collector's Fix — bazaar ledger
+/* Atlas — Bella & Riven Ventures
    Static site: talks to api.torn.com with each person's own key (kept in her browser only)
-   and to Supabase for the shared data (suppliers, lots, payouts, rent). */
+   and to Supabase for the shared data (money, stock, goals, flights, rent). */
 (() => {
 "use strict";
 
@@ -34,7 +34,7 @@ async function torn(path, params = {}) {
   const u = new URL("https://api.torn.com" + path);
   for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
   u.searchParams.set("key", key);
-  u.searchParams.set("comment", "CollectorsFix");
+  u.searchParams.set("comment", "Atlas");
   const r = await fetch(u);
   if (!r.ok) throw new Error(`Torn API HTTP ${r.status}`);
   const j = await r.json();
@@ -166,7 +166,7 @@ function parseCash(e, kind, me, names) {
 }
 
 /* ---------------- Sync ---------------- */
-async function sync(statusEl) {
+async function sync(statusEl, opts = {}) {
   const say = (m, c) => { if (statusEl) { statusEl.textContent = m; statusEl.className = "status" + (c ? " " + c : ""); } };
   say("Connecting to Torn…");
   const [ids, names] = await Promise.all([logTypes(), tornItems()]);
@@ -280,23 +280,72 @@ async function sync(statusEl) {
     if (error) throw new Error("Saving stock: " + error.message);
   }
 
+  // Holdings for the Inventory, Stock and Museum pages: display case every sync, the full inventory
+  // (equipped gear left out) every 10 minutes or when asked, since it takes one request per item category.
+  say("Reading inventory…");
+  const hold = [], placesDone = [];
+  try {
+    const d = await torn("/user/", { selections: "display" });
+    const disp = new Map();
+    for (const it of (d.display || [])) {
+      const id = +(it.ID ?? it.id ?? it.item_id); if (!id) continue;
+      const cur = disp.get(id) || { account_id: me, place: "display", item_id: id, item_name: it.name || names[id]?.name, item_type: it.type || names[id]?.type || "", qty: 0 };
+      cur.qty += Number(it.quantity ?? it.amount ?? 1); disp.set(id, cur);
+    }
+    hold.push(...disp.values()); placesDone.push("display");
+  } catch (e) { warnings.push("display case: " + e.message); }
+  const invKey = "atlas_inv_ts_" + me;
+  if (opts.inventory || nowTs() - (+LS.get(invKey) || 0) > 600) {
+    const inv = new Map(); let ok = false, blocked = "";
+    const cats = [...new Set(Object.values(names).map(n => n.type).filter(Boolean))].sort();
+    for (const cat of cats) {
+      try {
+        const j = await torn("/v2/user/inventory", { cat });
+        ok = true;
+        for (const it of (j.items || j.inventory || [])) {
+          if (it.equipped === true || it.equipped === 1 || (typeof it.equipped === "string" && it.equipped !== "0" && it.equipped !== "")) continue; // worn gear
+          if (it.faction_owned === true) continue; // borrowed from the faction armory
+          const id = +it.id; if (!id) continue;
+          const cur = inv.get(id) || { account_id: me, place: "inv", item_id: id, item_name: it.name || names[id]?.name, item_type: cat, qty: 0 };
+          cur.qty += Number(it.amount ?? it.quantity ?? 1); inv.set(id, cur);
+        }
+      } catch (e) { if (/ 16 /.test(e.message) || /error 16/.test(e.message)) { blocked = e.message; break; } }
+    }
+    if (blocked) warnings.push("inventory: " + blocked);
+    else if (ok) { hold.push(...inv.values()); placesDone.push("inv"); LS.set(invKey, String(nowTs())); }
+  }
+  if (placesDone.length) {
+    const { error: dErr } = await sb.from("holdings").delete().eq("account_id", me).in("place", placesDone);
+    if (dErr && /holdings/.test(dErr.message)) warnings.push("inventory not saved (run the Atlas SQL in Supabase)");
+    else for (let i = 0; i < hold.length; i += 400) {
+      const { error } = await sb.from("holdings").insert(hold.slice(i, i + 400).map(h => ({ ...h, qty: Math.max(0, h.qty), updated_at: new Date().toISOString() })));
+      if (error) { warnings.push("inventory: " + error.message); break; }
+    }
+  }
+  let travel = null;
+  try {
+    const t = await torn("/user/", { selections: "travel" });
+    if (t.travel) travel = { destination: t.travel.destination, method: t.travel.method, departed: +t.travel.departed || 0, arrival: +t.travel.timestamp || 0, time_left: +t.travel.time_left || 0, read: nowTs() };
+  } catch (e) { warnings.push("travel: " + e.message); }
+
   const newest = Math.max(prof?.last_log_ts || 0, ...[...all.values()].map(e => e.timestamp), from);
   const profRow = { user_id: session.user.id, email: session.user.email, torn_id: me, torn_name: basic.name,
     money: Number(basic.money_onhand) || 0, last_log_ts: newest, synced_ts: nowTs() };
   if (stocks && !stocks.error) Object.assign(profRow, { stocks_value: stocks.value, stocks: stocks.list, stocks_ts: nowTs() });
+  if (travel) profRow.travel = travel;
   let { error: pErr } = await sb.from("profiles").upsert(profRow);
+  if (pErr && /travel/.test(pErr.message)) { delete profRow.travel; warnings.push("travel not saved (run the Atlas SQL in Supabase)"); ({ error: pErr } = await sb.from("profiles").upsert(profRow)); }
   if (pErr && /stocks/.test(pErr.message)) { // database not updated yet: save without stocks
     warnings.push("stocks not saved (database is missing the stocks columns)");
     const { stocks_value, stocks: _s, stocks_ts, ...rest } = profRow; ({ error: pErr } = await sb.from("profiles").upsert(rest));
   }
   if (pErr) throw new Error("Saving profile: " + pErr.message);
 
-  say("Checking lots…");
   await loadAll();
-  const closed = await closeLots();
-  await loadAll();
-  say(`Synced ${basic.name} · ${readNote} · ${closed} lot${closed === 1 ? "" : "s"} closed · ${new Date().toLocaleTimeString("en-GB")}` +
-    (warnings.length ? ` · ⚠ ${warnings.join(" · ")}` : ""), warnings.length ? "err" : "okc");
+  if (state.suppliers.length) { if (await closeLots()) await loadAll(); }
+  const msg = `Synced ${basic.name} · ${readNote} · ${new Date().toLocaleTimeString("en-GB")}`;
+  say(msg + (warnings.length ? ` · ⚠ ${warnings.join(" · ")}` : ""), warnings.length ? "err" : "okc");
+  return { msg, warnings };
 }
 
 /* ---------------- Lots ---------------- */
@@ -414,61 +463,8 @@ async function loadEvents() {
   }
   return { data: out, error: null };
 }
-/* ---------------- Live "last sync" badge ---------------- */
-// Fixed in the top-right corner on every tab. Supabase Realtime pushes profile changes the moment someone syncs;
-// a light check every 30 s covers the case where the live connection drops.
-let loadedAt = 0, liveChannel = null, livePoll = null, badgeTick = null;
-function ago(ts) {
-  const m = Math.floor((Date.now() / 1000 - ts) / 60);
-  if (m < 1) return "just now";
-  if (m < 60) return `${m} min ago`;
-  const h = Math.floor(m / 60);
-  return h < 24 ? `${h} h ${m % 60} min ago` : `${Math.floor(h / 24)} d ago`;
-}
-function renderSyncBadge() {
-  let el = document.getElementById("syncBadge");
-  if (!session) { if (el) el.remove(); return; }
-  if (!el) { el = document.createElement("button"); el.id = "syncBadge"; el.type = "button"; document.body.appendChild(el);
-    el.onclick = async () => { if (!el.classList.contains("stale")) return; el.disabled = true; await loadAll(); render(); el.disabled = false; renderSyncBadge(); }; }
-  const last = [...state.profiles].sort((a, b) => (Number(b.synced_ts) || 0) - (Number(a.synced_ts) || 0))[0];
-  if (!last || !Number(last.synced_ts)) { el.className = ""; el.innerHTML = `<span class="lbl">LAST SYNC</span><b>nobody yet</b>`; return; }
-  const ts = Number(last.synced_ts);
-  const stale = ts > loadedAt + 2;
-  const time = new Date(ts * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-  const day = new Date(ts * 1000).toDateString() === new Date().toDateString() ? "" : new Date(ts * 1000).toLocaleDateString("en-GB", { day: "2-digit", month: "short" }) + " ";
-  el.className = stale ? "stale" : "";
-  el.title = stale ? "New data since you opened this page. Click to load it." : "Last sync of any account";
-  el.innerHTML = `<span class="lbl">${stale ? "NEW DATA · CLICK TO LOAD" : "LAST SYNC"}</span><b>${esc(last.torn_name || last.email || "?")}</b> <span>${day}${time} · ${ago(ts)}</span>`;
-}
-function startLive() {
-  if (liveChannel || !session) return;
-  const apply = row => {
-    if (!row || !row.user_id) return;
-    const i = state.profiles.findIndex(p => p.user_id === row.user_id);
-    if (i >= 0) state.profiles[i] = { ...state.profiles[i], ...row }; else state.profiles.push(row);
-    renderSyncBadge();
-  };
-  try {
-    liveChannel = sb.channel("cf-profiles")
-      .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, payload => apply(payload.new))
-      .subscribe();
-  } catch (e) { console.warn("realtime", e); }
-  livePoll = setInterval(async () => {
-    if (document.hidden) return;
-    const { data } = await sb.from("profiles").select("user_id,email,torn_id,torn_name,synced_ts");
-    (data || []).forEach(apply);
-  }, 30000);
-  badgeTick = setInterval(renderSyncBadge, 30000);
-}
-function stopLive() {
-  if (liveChannel) { sb.removeChannel(liveChannel); liveChannel = null; }
-  clearInterval(livePoll); clearInterval(badgeTick); livePoll = badgeTick = null;
-  renderSyncBadge();
-}
-
 async function loadAll() {
-  const trackStart = 0;
-  const [sup, lots, shares, profiles, stock, events, settings, manual, rentLog, overrides] = await Promise.all([
+  const [sup, lots, shares, profiles, stock, events, settings, manual, rentLog, overrides, holdings, goals, flights] = await Promise.all([
     sb.from("suppliers").select("*").order("name"),
     sb.from("lots").select("*").order("closed_ts", { ascending: false }).limit(500),
     sb.from("lot_shares").select("*").order("id", { ascending: false }).limit(1000),
@@ -478,18 +474,24 @@ async function loadAll() {
     sb.from("settings").select("*"),
     sb.from("money_entries").select("*").order("ts", { ascending: false }).limit(5000),
     sb.from("rent_log").select("*").order("paid_at", { ascending: false }).limit(500),
-    sb.from("lot_overrides").select("*").order("created_ts").limit(5000)
+    sb.from("lot_overrides").select("*").order("created_ts").limit(5000),
+    sb.from("holdings").select("*").limit(10000),
+    sb.from("goals").select("*").order("due", { ascending: true, nullsFirst: false }).limit(500),
+    sb.from("flight_plans").select("*").order("depart_at").limit(500)
   ]);
   const err = [sup, lots, shares, profiles, stock, events, settings].find(r => r.error);
-  state.manual = manual.error ? null : manual.data;   // null = table not created yet
-  state.rentLog = rentLog.error ? [] : rentLog.data;
-  state.overrides = overrides.error ? null : overrides.data;   // null = table not created yet
-  loadedAt = Math.max(nowTs(), ...state.profiles.map(p => Number(p.synced_ts) || 0));
-  setTimeout(renderSyncBadge, 0);
   if (err) throw new Error(err.error.message + " — did you run setup.sql in Supabase?");
+  state.manual = manual.error ? null : manual.data;          // null = table not created yet
+  state.rentLog = rentLog.error ? [] : rentLog.data;
+  state.overrides = overrides.error ? null : overrides.data;
+  state.holdings = holdings.error ? null : holdings.data;
+  state.goals = goals.error ? null : goals.data;
+  state.flights = flights.error ? null : flights.data;
   state.suppliers = sup.data; state.lots = lots.data; state.shares = shares.data; state.profiles = profiles.data;
   state.stock = stock.data; state.events = events.data;
   state.settings = Object.fromEntries(settings.data.map(r => [r.key, r.value]));
+  _byName = null;
+  loadedAt = Math.max(nowTs(), ...state.profiles.map(p => Number(p.synced_ts) || 0));
 }
 
 async function saveSetting(key, value) {
@@ -498,43 +500,14 @@ async function saveSetting(key, value) {
   state.settings[key] = value;
 }
 
-/* ---------------- Shell ---------------- */
-const VIEWS = { till: "Daily Till", money: "Money", bazaar: "Bazaar Listings", alerts: "Payouts", lots: "Lots", suppliers: "Suppliers", rent: "Rent", settings: "Settings" };
+/* =====================================================================
+   ATLAS — Bella & Riven Ventures
+   ===================================================================== */
 
-function shell(inner) {
-  const view = currentView();
-  const pending = state.shares.filter(s => s.status === "pending").length;
-  const me = state.profiles.find(p => p.user_id === session.user.id);
-  $app.innerHTML = `
-    <header>
-      <h1><small>Collector's Fix</small>${esc(VIEWS[view])}</h1>
-      <div class="who">
-        <span>${esc(session.user.email)}${me ? ` · ${esc(me.torn_name)} [${me.torn_id}]` : ""}</span>
-        <span>${tornKey() ? `<button class="go small" id="syncBtn" type="button">Sync now</button>` : `<a href="#settings" style="color:var(--neon)">Add your Torn key →</a>`}</span>
-        <span class="status" id="syncStatus"></span>
-      </div>
-    </header>
-    <nav>${Object.entries(VIEWS).map(([k, v]) =>
-      `<a href="#${k}" ${k === view ? 'aria-current="page"' : ""}>${v}${k === "alerts" && pending ? `<span class="count">${pending}</span>` : ""}</a>`).join("")}</nav>
-    ${inner}`;
-  const btn = document.getElementById("syncBtn");
-  if (btn) btn.onclick = async () => {
-    btn.disabled = true;
-    const st = document.getElementById("syncStatus");
-    try { await sync(st); const m = st.textContent, c = st.className; render(); const s2 = document.getElementById("syncStatus"); s2.textContent = m; s2.className = c; }
-    catch (e) { st.textContent = e.message; st.className = "status err"; btn.disabled = false; }
-  };
-}
-
-function currentView() { const h = location.hash.slice(1); return VIEWS[h] ? h : "till"; }
-
-function render() {
-  const v = currentView();
-  ({ till: viewTill, money: viewMoney, bazaar: viewBazaar, alerts: viewAlerts, lots: viewLots, suppliers: viewSuppliers, rent: viewRent, settings: viewSettings })[v]();
-}
-
-/* ---------------- Daily Till ---------------- */
-let tillDay = null;
+/* ---------------- Small helpers ---------------- */
+const short = n => { n = Number(n) || 0; const a = Math.abs(n), s = n < 0 ? "−$" : "$";
+  return a >= 1e9 ? s + (a / 1e9).toFixed(2) + "B" : a >= 1e6 ? s + (a / 1e6).toFixed(1) + "M" : a >= 1e3 ? s + Math.round(a / 1e3) + "k" : s + Math.round(a); };
+const num = n => Math.round(Number(n) || 0).toLocaleString("en-US");
 function dayRange(day) {
   const [y, m, d] = day.split("-").map(Number);
   const start = LS.get("cf_tz") === "local" ? new Date(y, m - 1, d).getTime() : Date.UTC(y, m - 1, d);
@@ -546,107 +519,66 @@ function todayStr() {
   const p = n => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
-const fmtTime = ts => new Date(ts * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: LS.get("cf_tz") === "local" ? undefined : "UTC" });
+const tzOpt = () => (LS.get("cf_tz") === "local" ? {} : { timeZone: "UTC" });
+const fmtTime = ts => new Date(ts * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", ...tzOpt() });
+const fmtDay = ts => new Date(ts * 1000).toLocaleDateString("en-GB", { weekday: "short", day: "2-digit", month: "short", ...tzOpt() });
+const localClock = d => d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+const toLocalInput = d => { const p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
+function ago(ts) {
+  const m = Math.floor((Date.now() / 1000 - ts) / 60);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m} min ago`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h} h ${m % 60} min ago` : `${Math.floor(h / 24)} d ago`;
+}
+function dur(sec) {
+  sec = Math.max(0, Math.round(sec)); const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${String(m).padStart(2, "0")} min` : `${m} min`;
+}
+const acctName = id => state.profiles.find(p => +p.torn_id === +id)?.torn_name || TEAM[+id] || `#${id}`;
+const byEmail = e => state.profiles.find(p => p.email && p.email === e)?.torn_name || e || "";
+const meProfile = () => state.profiles.find(p => p.user_id === session?.user?.id);
 
-function stocksPanel(net) {
-  const ps = state.profiles.filter(p => p.stocks_value != null);
-  const total = ps.reduce((a, p) => a + Number(p.stocks_value || 0), 0);
-  const last = ps.length ? Math.max(...ps.map(p => Number(p.stocks_ts) || 0)) : 0;
-  const wallets = state.profiles.reduce((a, p) => a + Number(p.money || 0), 0);
-  const tip = p => (p.stocks || []).map(h => `${h.acronym || h.name}: ${Number(h.shares).toLocaleString("en-US")} sh · ${money(h.value)}`).join("\n");
-  return `<div class="panel pad stocks">
-    <div><span class="sub">STOCKS BY ACCOUNT</span>
-      ${ps.length ? ps.map(p => `<div class="acct" title="${esc(tip(p))}"><b>${esc(p.torn_name || p.email)}</b><span class="big" style="font-size:22px">${money(p.stocks_value)}</span></div>`).join("")
-        : `<p class="note">No stock data yet. Add the <b>stocks</b> permission (User and Torn) to your key, then sync.</p>`}</div>
-    <div><span class="sub">STOCKS COMBINED</span><div class="big">${money(total)}</div>
-      <div class="sub">${last ? "share prices as of " + new Date(last * 1000).toLocaleString("en-GB", { dateStyle: "short", timeStyle: "short" }) : ""}</div></div>
-    <div><span class="sub">TOTAL MONEY (WALLETS + STOCKS)</span><div class="big pos">${money(wallets + total)}</div>
-      <div class="sub">${money(wallets)} in wallets + ${money(total)} in stocks · today's sales are already inside these</div></div>
-  </div>`;
+/* Item catalogue (names, types, market values), cached for a day by tornItems(). */
+function itemsCache() { try { return JSON.parse(LS.get("cf_items") || "null")?.items || {}; } catch { return {}; } }
+let _byName = null;
+// Ids we already know, so icons show even before this browser has downloaded Torn's item list.
+const KNOWN_IDS = { "Sheep Plushie": 186, "Teddy Bear Plushie": 187, "Kitten Plushie": 215, "Jaguar Plushie": 258, "Wolverine Plushie": 261,
+  "Nessie Plushie": 266, "Red Fox Plushie": 268, "Monkey Plushie": 269, "Chamois Plushie": 273, "Panda Plushie": 274, "Lion Plushie": 281,
+  "Camel Plushie": 384, "Stingray Plushie": 618, "Dahlia": 260, "Crocus": 263, "Orchid": 264, "Heather": 267, "Ceibo Flower": 271,
+  "Edelweiss": 272, "Peony": 276, "Cherry Blossom": 277, "African Violet": 282, "Tribulus Omanense": 385, "Banana Orchid": 617,
+  "Cannabis": 196, "Ecstasy": 197, "Ketamine": 198, "LSD": 199, "Opium": 200, "PCP": 201, "Shrooms": 203, "Speed": 204, "Vicodin": 205, "Xanax": 206 };
+function itemIdByName(name) {
+  if (!name) return null;
+  if (!_byName || !_byName.size) { _byName = new Map(Object.entries(KNOWN_IDS).map(([n, id]) => [n.toLowerCase(), id]));
+    for (const h of state.holdings || []) if (h.item_name) _byName.set(String(h.item_name).toLowerCase(), +h.item_id);
+    for (const [id, it] of Object.entries(itemsCache())) _byName.set(String(it.name).toLowerCase(), +id); }
+  const k = name.toLowerCase();
+  if (_byName.has(k)) return _byName.get(k);
+  const held = (state.holdings || []).find(h => String(h.item_name || "").toLowerCase() === k);
+  if (held) return +held.item_id;
+  const words = k.replace(/[^a-z0-9 ]/g, " ").split(/\s+/).filter(Boolean);
+  for (const [n, id] of _byName) if (words.every(w => n.includes(w))) return id;
+  return null;
+}
+const itemValue = id => Number(itemsCache()[id]?.value) || 0;
+
+/* Torn's own item art, with a neutral mark if it can't load. */
+function thumb(id, dir, size = "") {
+  const arrow = dir === "in" ? "↑" : dir === "out" ? "↓" : "";
+  const img = id ? `<img src="https://www.torn.com/images/items/${+id}/large.png" alt="" loading="lazy" onerror="this.parentNode.classList.add('noimg')">` : "";
+  return `<span class="thumb ${size} ${id ? "" : "noimg"}">${img}<span class="fb ${dir || ""}">${arrow || "◆"}</span>${id && arrow ? `<span class="dir ${dir}">${arrow}</span>` : ""}</span>`;
 }
 
-function viewTill() {
-  tillDay = tillDay || todayStr();
-  const { from, to } = dayRange(tillDay);
-  const ev = state.events.filter(e => e.ts >= from && e.ts <= to && KIND_LABEL[e.kind]);
-  const sum = (k, f = "net") => ev.filter(e => e.kind === k).reduce((a, e) => a + Number(e[f]), 0);
-  const cnt = k => ev.filter(e => e.kind === k);
-  const bz = sum("bazaar_sale"), im = sum("im_sale"), imFee = sum("im_sale", "fee"), loss = sum("mug");
-  const lotsToday = state.lots.filter(l => l.closed_ts >= from && l.closed_ts <= to);
-  const supToday = state.shares.filter(s => lotsToday.some(l => l.id === s.lot_id)).reduce((a, s) => a + Number(s.payout), 0);
-  const BUY = ["im_buy", "bazaar_buy", "abroad_buy", "shop_buy"];
-  const buys = state.events.filter(e => e.ts >= from && e.ts <= to && BUY.includes(e.kind));
-  const spent = buys.reduce((a, e) => a + Number(e.gross), 0);
-  const mugs = cnt("mug").length;
-  const losses = loss + spent;
-  const net = bz + im - losses;
-  const agg = new Map();
-  for (const e of ev.filter(e => e.kind === "bazaar_sale" || e.kind === "im_sale")) {
-    const k = e.kind + "|" + e.item_id;
-    const a = agg.get(k) || { kind: e.kind, name: e.item_name, qty: 0, net: 0 };
-    a.qty += e.qty; a.net += Number(e.net); agg.set(k, a);
-  }
-  const [y, m, d] = tillDay.split("-");
-  shell(`
-    <div class="panel pad row">
-      <button class="ghost" id="prev" type="button" aria-label="Previous day">◀</button>
-      <label for="day">Day<input id="day" type="date" value="${tillDay}"></label>
-      <button class="ghost" id="next" type="button" aria-label="Next day">▶</button>
-      <label for="tz">Day rollover
-        <select id="tz"><option value="tct">Midnight TCT (Torn time)</option><option value="local" ${LS.get("cf_tz") === "local" ? "selected" : ""}>Midnight on my clock</option></select>
-      </label>
-      <span class="sub">${d}/${m}/${y}</span>
-    </div>
-    <div class="drawers">
-      <div class="panel drawer" style="--c:var(--neon)"><h2>Bazaar</h2><div class="big">${money(bz)}</div>
-        <div class="sub">${cnt("bazaar_sale").length} sales · ${cnt("bazaar_sale").reduce((a, e) => a + e.qty, 0)} items</div></div>
-      <div class="panel drawer" style="--c:var(--teal)"><h2>Item Market</h2><div class="big">${money(im)}</div>
-        <div class="sub">${cnt("im_sale").length} sales · fees ${money(imFee)}</div></div>
-      <div class="panel drawer" style="--c:var(--bad)"><h2>Losses</h2><div class="big neg">${losses ? "−" : ""}${money(losses)}</div>
-        <div class="sub">${mugs} mugging${mugs === 1 ? "" : "s"}, ${buys.length} purchase${buys.length === 1 ? "" : "s"}</div></div>
-      <div class="panel drawer" style="--c:var(--rust)"><h2>Owed from lots closed</h2><div class="big">${money(supToday)}</div>
-        <div class="sub">${lotsToday.length} lot${lotsToday.length === 1 ? "" : "s"} sold out today</div></div>
-    </div>
-    <div class="panel pad row" style="justify-content:space-between">
-      <div><span class="sub">NET TODAY (sales − losses)</span><div class="big ${net < 0 ? "neg" : "pos"}">${money(net)}</div></div>
-      <p class="note">Item Market amounts are after the 5% fee. Supplier shares are settled per lot, on the Payouts tab.</p>
-    </div>
-    ${stocksPanel(net)}
-    <section><h3>By item</h3><div class="panel tbl"><table>
-      <thead><tr><th>Item</th><th>Where</th><th class="n">Qty</th><th class="n">Avg</th><th class="n">Total</th></tr></thead>
-      <tbody>${agg.size ? [...agg.values()].sort((a, b) => b.net - a.net).map(a =>
-        `<tr><td>${esc(a.name)}</td><td><span class="pill ${a.kind}">${KIND_LABEL[a.kind]}</span></td><td class="n">${a.qty}</td><td class="n">${money(a.net / a.qty)}</td><td class="n">${money(a.net)}</td></tr>`).join("")
-        : `<tr><td colspan="5" class="empty">No sales on this day${state.events.length ? "" : " yet. Press Sync now to read your logs"}.</td></tr>`}</tbody>
-    </table></div></section>
-    <section><h3>Ledger</h3><div class="panel tbl"><table>
-      <thead><tr><th>Time</th><th>Type</th><th>Detail</th><th class="n">Qty</th><th class="n">Amount</th></tr></thead>
-      <tbody>${ev.length ? [...ev].sort((a, b) => a.ts - b.ts).map(e => {
-        const sup = state.suppliers.find(s => +s.torn_id === +e.counterparty_id);
-        const from = isTeam(e.counterparty_id) ? `${esc(TEAM[+e.counterparty_id] || "team")} (Collector's Fix)` : sup ? esc(sup.name) + " (supplier)" : "player #" + (e.counterparty_id ?? "?");
-        const detail = e.kind === "mug" ? `Mugged by player #${e.counterparty_id ?? "?"}` : e.kind === "receive" ? `${esc(e.item_name)} from ${from}` : esc(e.item_name);
-        const amt = e.kind === "mug" ? `<span class="neg">−${money(e.net)}</span>` : e.kind === "receive" ? "—" : money(e.net);
-        return `<tr><td class="t">${fmtTime(e.ts)}</td><td><span class="pill ${e.kind}">${KIND_LABEL[e.kind]}</span></td><td>${detail}</td><td class="n">${e.kind === "mug" ? "—" : e.qty}</td><td class="n">${amt}</td></tr>`;
-      }).join("") : `<tr><td colspan="5" class="empty">Nothing recorded on this day.</td></tr>`}</tbody>
-    </table></div></section>`);
-  const go = n => { const [Y, M, D] = tillDay.split("-").map(Number); tillDay = new Date(Date.UTC(Y, M - 1, D + n)).toISOString().slice(0, 10); render(); };
-  document.getElementById("prev").onclick = () => go(-1);
-  document.getElementById("next").onclick = () => go(1);
-  document.getElementById("day").onchange = e => { tillDay = e.target.value || todayStr(); render(); };
-  document.getElementById("tz").onchange = e => { LS.set("cf_tz", e.target.value); render(); };
-}
-
-/* ---------------- Money (statement) ---------------- */
-const TAGS = ["Sale", "Purchase", "Trade", "Supplier payment", "Rent", "Transfer", "Gift", "Loan", "Investment", "Loss", "Other"];
+/* ---------------- Statement rows (shared by Overview and Finances) ---------------- */
+const TAGS = ["Sale", "Purchase", "Trade", "Rent", "Transfer", "Gift", "Loan", "Investment", "Loss", "Other"];
 const METHODS = ["Trade", "Sent money", "In person", "Bazaar", "Item Market", "Shop", "Other"];
-let moneyFilter = { period: "7", dir: "all", internal: false };
-
 function statementRows() {
   const supByTorn = new Map(state.suppliers.map(s => [+s.torn_id, s]));
-  const acctName = id => state.profiles.find(p => +p.torn_id === +id)?.torn_name || TEAM[+id] || `#${id}`;
   const who = id => id == null ? "?" : isTeam(id) ? acctName(id) : supByTorn.get(+id)?.name || `player #${id}`;
   const out = [];
   for (const e of state.events) {
-    const base = { ts: +e.ts, account: acctName(e.account_id), amount: Number(e.net) };
+    const base = { ts: +e.ts, account: acctName(e.account_id), amount: Number(e.net), item_id: e.item_id || null };
     const q = e.qty ? `${e.qty}× ` : "";
     switch (e.kind) {
       case "bazaar_sale": out.push({ ...base, dir: "in", what: `Sold ${q}${e.item_name}`, tag: "Sale", method: "Bazaar" }); break;
@@ -655,112 +587,363 @@ function statementRows() {
       case "bazaar_buy": out.push({ ...base, dir: "out", what: `Bought ${q}${e.item_name}`, tag: "Purchase", method: "Bazaar", note: e.counterparty_id ? `from ${who(e.counterparty_id)}` : "", amount: Number(e.gross) }); break;
       case "abroad_buy": out.push({ ...base, dir: "out", what: `Bought ${q}${e.item_name}`, tag: "Purchase", method: "Shop abroad", amount: Number(e.gross) }); break;
       case "shop_buy": out.push({ ...base, dir: "out", what: `Bought ${q}${e.item_name}`, tag: "Purchase", method: "City shop", amount: Number(e.gross) }); break;
-      case "mug": out.push({ ...base, dir: "out", what: `Mugged by ${who(e.counterparty_id)}`, tag: "Loss", method: "Mugging" }); break;
+      case "mug": out.push({ ...base, item_id: null, dir: "out", what: `Mugged by ${who(e.counterparty_id)}`, tag: "Loss", method: "Mugging" }); break;
       case "money_send": {
         const internal = isTeam(e.counterparty_id), sup = supByTorn.get(+e.counterparty_id);
-        out.push({ ...base, dir: "out", internal, what: internal ? `Moved to ${who(e.counterparty_id)}` : `Sent to ${who(e.counterparty_id)}`, tag: internal ? "Internal" : sup ? "Supplier payment" : "Transfer", method: "Sent money" }); break;
+        out.push({ ...base, item_id: null, dir: "out", internal, what: internal ? `Moved to ${who(e.counterparty_id)}` : `Sent to ${who(e.counterparty_id)}`, tag: internal ? "Internal" : sup ? "Supplier" : "Transfer", method: "Sent money" }); break;
       }
       case "money_receive": {
         const internal = isTeam(e.counterparty_id);
-        out.push({ ...base, dir: "in", internal, what: internal ? `Moved from ${who(e.counterparty_id)}` : `Received from ${who(e.counterparty_id)}`, tag: internal ? "Internal" : "Transfer", method: "Sent money" }); break;
+        out.push({ ...base, item_id: null, dir: "in", internal, what: internal ? `Moved from ${who(e.counterparty_id)}` : `Received from ${who(e.counterparty_id)}`, tag: internal ? "Internal" : "Transfer", method: "Sent money" }); break;
       }
       case "cash_in": case "cash_out": {
         const [cat, label] = String(e.item_name || "").includes("::") ? e.item_name.split("::") : ["", e.item_name || "Money"];
         const stocks = /^stock (buy|sell)/i.test(label);
-        out.push({ ...base, dir: e.kind === "cash_in" ? "in" : "out", internal: stocks,
+        out.push({ ...base, item_id: null, dir: e.kind === "cash_in" ? "in" : "out", internal: stocks,
           what: stocks ? (e.kind === "cash_out" ? `Moved into stocks · ${label.replace(/^stock buy\s*·?\s*/i, "")}` : `Taken out of stocks · ${label.replace(/^stock sell\s*·?\s*/i, "")}`).replace(/ · $/, "") : label,
           tag: stocks ? "Stocks" : (cat || "Other"), method: cat || "Torn" }); break;
       }
     }
   }
-  for (const r of state.rentLog || []) out.push({ ts: Math.floor(new Date(r.paid_at).getTime() / 1000), dir: "out", what: "Rent", tag: "Rent", method: "Rent", amount: Number(r.amount), account: r.paid_by || "", note: "marked on the Rent tab" });
+  for (const r of state.rentLog || []) out.push({ ts: Math.floor(new Date(r.paid_at).getTime() / 1000), dir: "out", what: "Rent", tag: "Rent", method: "Rent", amount: Number(r.amount), account: byEmail(r.paid_by), note: "marked on the Rent page" });
   for (const m of state.manual || []) out.push({ ts: +m.ts, dir: m.direction, what: m.description, tag: m.tag, method: m.method, amount: Number(m.amount), account: m.account || "", manual: m.id });
   return out.sort((a, b) => b.ts - a.ts);
 }
+function stmtLine(r, opts = {}) {
+  return `<div class="sline ${r.dir}${r.internal ? " internal" : ""}">
+    ${thumb(r.item_id, r.dir)}
+    <div class="swhat"><b>${esc(r.what)}</b><span class="meta">${esc(r.method)}${r.account ? " · " + esc(r.account) : ""} · ${fmtTime(r.ts)}${r.note ? " · " + esc(r.note) : ""}</span></div>
+    ${opts.tags === false ? "" : `<span class="tag">${esc(r.tag)}</span>`}
+    <span class="samt">${r.dir === "in" ? "+" : "−"}${money(r.amount)}</span>
+    ${opts.del && r.manual ? `<button class="ghost xs" data-del="${r.manual}" type="button" aria-label="Delete entry">✕</button>` : opts.del ? `<span></span>` : ""}
+  </div>`;
+}
+function wealth() {
+  const wallets = state.profiles.reduce((a, p) => a + Number(p.money || 0), 0);
+  const stocks = state.profiles.reduce((a, p) => a + Number(p.stocks_value || 0), 0);
+  return { wallets, stocks, total: wallets + stocks };
+}
+function todayFlows() {
+  const { from, to } = dayRange(todayStr());
+  const rows = statementRows().filter(r => r.ts >= from && r.ts <= to && !r.internal);
+  const inn = rows.filter(r => r.dir === "in"), out = rows.filter(r => r.dir === "out");
+  return { rows, in: inn.reduce((a, r) => a + r.amount, 0), out: out.reduce((a, r) => a + r.amount, 0),
+    sales: inn.filter(r => r.tag === "Sale").length, buys: out.filter(r => r.tag === "Purchase").length, mugs: out.filter(r => r.method === "Mugging").length };
+}
 
-function viewMoney() {
-  const nowS = nowTs();
-  const since = moneyFilter.period === "today" ? dayRange(todayStr()).from : moneyFilter.period === "all" ? 0 : nowS - (+moneyFilter.period) * 86400;
-  let rows = statementRows().filter(r => r.ts >= since);
-  if (!moneyFilter.internal) rows = rows.filter(r => !r.internal);
-  const totIn = rows.filter(r => r.dir === "in").reduce((a, r) => a + r.amount, 0);
-  const isMug = r => r.method === "Mugging";
-  const totOut = rows.filter(r => r.dir === "out" && !isMug(r)).reduce((a, r) => a + r.amount, 0);
-  const mugRows = rows.filter(isMug), totMug = mugRows.reduce((a, r) => a + r.amount, 0);
-  const balance = totIn - totOut - totMug;
-  const inCount = rows.filter(r => r.dir === "in").length;
-  const byTag = new Map();
-  for (const r of rows.filter(r => r.dir === "out" && !isMug(r))) byTag.set(r.tag, (byTag.get(r.tag) || 0) + r.amount);
-  if (moneyFilter.dir !== "all") rows = rows.filter(r => r.dir === moneyFilter.dir);
-  const days = new Map();
-  for (const r of rows) {
-    const k = new Date(r.ts * 1000).toLocaleDateString("en-GB", { weekday: "short", day: "2-digit", month: "short", year: "numeric", timeZone: LS.get("cf_tz") === "local" ? undefined : "UTC" });
-    (days.get(k) || days.set(k, []).get(k)).push(r);
+/* ---------------- Travel ---------------- */
+// One-way flight time in minutes with a private airstrip.
+const ROUTES = [["Mexico", 18], ["Cayman Islands", 25], ["Canada", 29], ["Hawaii", 94], ["United Kingdom", 111], ["Argentina", 117],
+  ["Switzerland", 123], ["Japan", 158], ["China", 169], ["UAE", 190], ["South Africa", 208]];
+const routeMin = dest => (ROUTES.find(([n]) => n.toLowerCase() === String(dest).toLowerCase() || String(dest).toLowerCase().includes(n.toLowerCase().split(" ")[0])) || [0, 0])[1];
+function travelState(p) {
+  const t = p.travel; if (!t) return { kind: "unknown", label: "No travel data yet", sub: "Sync with the travel permission" };
+  const now = nowTs(), left = Math.max(0, (t.arrival || 0) - now);
+  if (t.destination === "Torn" && left > 0) return { kind: "flying", label: "Flying home to Torn", sub: `lands ${localClock(new Date(t.arrival * 1000))}`, left, t };
+  if (t.destination === "Torn") return { kind: "home", label: "In Torn City", sub: t.departed ? `last trip landed ${ago(t.arrival)}` : "" };
+  if (left > 0) return { kind: "flying", label: `Flying to ${t.destination}`, sub: `lands ${localClock(new Date(t.arrival * 1000))}`, left, t };
+  return { kind: "abroad", label: `In ${t.destination}`, sub: `landed ${ago(t.arrival)}` };
+}
+
+/* ---------------- Museum sets ---------------- */
+const MUSEUM = [
+  { key: "plushie", name: "Plushie Set", points: 10, items: [
+    ["Kitten Plushie", 1, "Torn · Bits 'n' Bobs"], ["Sheep Plushie", 1, "Torn · Bits 'n' Bobs"], ["Teddy Bear Plushie", 1, "Torn · Bits 'n' Bobs"],
+    ["Monkey Plushie", 1, "Argentina"], ["Wolverine Plushie", 1, "Canada"], ["Stingray Plushie", 1, "Cayman Islands"], ["Panda Plushie", 1, "China"],
+    ["Jaguar Plushie", 1, "Mexico"], ["Lion Plushie", 1, "South Africa"], ["Chamois Plushie", 1, "Switzerland"], ["Camel Plushie", 1, "UAE"],
+    ["Nessie Plushie", 1, "United Kingdom"], ["Red Fox Plushie", 1, "United Kingdom"]] },
+  { key: "flower", name: "Exotic Flower Set", points: 10, items: [
+    ["Ceibo Flower", 1, "Argentina"], ["Crocus", 1, "Canada"], ["Banana Orchid", 1, "Cayman Islands"], ["Peony", 1, "China"], ["Orchid", 1, "Hawaii"],
+    ["Cherry Blossom", 1, "Japan"], ["Dahlia", 1, "Mexico"], ["African Violet", 1, "South Africa"], ["Edelweiss", 1, "Switzerland"],
+    ["Tribulus Omanense", 1, "UAE"], ["Heather", 1, "United Kingdom"]] },
+  { key: "arrow", name: "Arrowhead Set", points: 25, items: [
+    ["Chalcedony Point", 1, "Argentina"], ["Quartz Point", 1, "Canada"], ["Basalt Point", 1, "Hawaii"], ["Obsidian Point", 1, "Mexico"],
+    ["Quartzite Point", 1, "South Africa"], ["Chert Point", 1, "United Kingdom"]] },
+  { key: "coin", name: "Medieval Coin Set", points: 100, items: [["Leopard Coin", 1], ["Florin Coin", 1], ["Gold Noble Coin", 1]] },
+  { key: "script", name: "Companion Scripts", points: 1000, items: [["Companion Script : Abdullah", 1], ["Companion Script : Ali", 1], ["Companion Script : Ubay", 1]] },
+  { key: "senet", name: "Senet Game Set", points: 2000, items: [["Senet Board", 1], ["White Senet Pawn", 5], ["Black Senet Pawn", 5]] }
+];
+const ARTIFACTS = [
+  ["Meteorite Fragment", 15, "Bought in Argentina"], ["Patagonian Fossil", 20, "Bought in Argentina"],
+  ["Vairocana Buddha", 100, "Needs South Asian Archaeology · city finds, Disposal crime, Window of Opportunity OC"],
+  ["Ganesha Sculpture", 250, "Needs South Asian Archaeology · city finds, Disposal crime, Window of Opportunity OC"],
+  ["Shabti Sculpture", 500, "Needs Egyptian Archaeology · city finds, Disposal crime, Window of Opportunity OC"],
+  ["Egyptian Amulet", 10000, "Needs Egyptian Archaeology · extremely rare city find"]
+];
+function ownedByName(name) {
+  const id = itemIdByName(name), k = name.toLowerCase();
+  return (state.holdings || []).filter(h => (id && +h.item_id === id) || String(h.item_name || "").toLowerCase() === k).reduce((a, h) => a + h.qty, 0);
+}
+
+/* ---------------- Live updates ---------------- */
+// Each open browser syncs its own account every 2 minutes; when the other account syncs, this page reloads its data.
+let loadedAt = 0, liveChannel = null, livePoll = null, autoTimer = null, tickTimer = null, syncing = false, pendingRender = false, lastSyncNote = null;
+function busyTyping() { const a = document.activeElement; return !!(a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.closest("main")); }
+function softRender() { if (busyTyping()) { pendingRender = true; liveFoot(); return; } pendingRender = false; render(); }
+document.addEventListener("focusout", () => setTimeout(() => { if (pendingRender && !busyTyping()) softRender(); }, 60));
+async function runSync(full) {
+  _byName = null;
+  if (syncing || !tornKey() || !session) return;
+  syncing = true; liveFoot();
+  try { lastSyncNote = await sync(null, { inventory: !!full }); }
+  catch (e) { lastSyncNote = { msg: e.message, warnings: [e.message], failed: true }; }
+  syncing = false; softRender();
+}
+function liveFoot() {
+  const el = document.getElementById("liveFoot"); if (!el) return;
+  const last = [...state.profiles].sort((a, b) => (Number(b.synced_ts) || 0) - (Number(a.synced_ts) || 0))[0];
+  const warn = lastSyncNote?.warnings?.length;
+  el.innerHTML = `
+    <button class="live ${syncing ? "busy" : ""} ${pendingRender ? "stale" : ""}" type="button" id="liveBtn" title="${tornKey() ? "Sync my account now" : "Add your Torn key in Settings"}">
+      <i></i><span>${syncing ? "Syncing…" : pendingRender ? "New data · tap to show" : last?.synced_ts ? `Live · ${ago(+last.synced_ts)}` : "Not synced yet"}</span></button>
+    ${warn ? `<a class="warn" href="#settings" title="${esc(lastSyncNote.warnings.join("\n"))}">⚠ ${warn} sync note${warn === 1 ? "" : "s"}</a>` : ""}
+    ${state.profiles.map(p => { const t = travelState(p);
+      return `<div class="acct"><span class="av">${esc((p.torn_name || "?")[0])}</span><div>${esc(p.torn_name || p.email)}<small>${t.kind === "flying" ? `✈ ${esc(t.label.replace("Flying ", ""))} · ${dur(t.left)}` : esc(t.label)}</small></div></div>`; }).join("")}`;
+  document.getElementById("liveBtn").onclick = () => { if (pendingRender) { pendingRender = false; render(); } else runSync(true); };
+}
+function startLive() {
+  if (liveChannel || !session) return;
+  const others = async () => {
+    const { data } = await sb.from("profiles").select("user_id,synced_ts");
+    if ((data || []).some(p => p.user_id !== session.user.id && +p.synced_ts > loadedAt + 2)) { await loadAll(); softRender(); }
+  };
+  try {
+    liveChannel = sb.channel("atlas-profiles")
+      .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, payload => {
+        if (payload.new && payload.new.user_id !== session.user.id && +payload.new.synced_ts > loadedAt + 2 && !syncing) others();
+      }).subscribe();
+  } catch (e) { console.warn("realtime", e); }
+  livePoll = setInterval(() => { if (!document.hidden && !syncing) others(); }, 45000);
+  autoTimer = setInterval(() => { if (!document.hidden) runSync(false); }, 120000);
+  tickTimer = setInterval(() => { liveFoot(); document.querySelectorAll("[data-count]").forEach(n => { n.textContent = dur(+n.dataset.count - nowTs()); }); }, 30000);
+  const mine = meProfile();
+  if (tornKey() && (!mine || nowTs() - (+mine.synced_ts || 0) > 120)) setTimeout(() => runSync(false), 800);
+}
+function stopLive() {
+  if (liveChannel) { sb.removeChannel(liveChannel); liveChannel = null; }
+  [livePoll, autoTimer, tickTimer].forEach(clearInterval); livePoll = autoTimer = tickTimer = null;
+}
+
+/* ---------------- Contour background + palettes ---------------- */
+const PALETTES = { brass: "Ink & Brass", forest: "Forest Survey", glacier: "Glacier", parchment: "Daylight Map" };
+function applyPalette(p) {
+  if (!PALETTES[p]) p = "brass";
+  document.documentElement.dataset.palette = p;
+  try { localStorage.setItem("atlas_palette", p); } catch {}
+  topo.colours();
+}
+const topo = (() => {
+  const c = document.getElementById("topo"); if (!c) return { colours() {} };
+  const x = c.getContext("2d"), dpr = Math.min(devicePixelRatio || 1, 1.5), still = matchMedia("(prefers-reduced-motion: reduce)");
+  let rgb = "201,162,74", light = false, w = 0, h = 0, last = 0;
+  const size = () => { w = c.width = Math.round(innerWidth * dpr); h = c.height = Math.round(innerHeight * dpr); };
+  function draw(time) {
+    const t = time / 1000; x.clearRect(0, 0, w, h);
+    const s = 20 * dpr, cols = Math.ceil(w / s) + 1, rows = Math.ceil(h / s) + 1;
+    const f = (i, j) => Math.sin(i * .11 + t * .07) * Math.cos(j * .09 - t * .05) + Math.sin((i + j) * .05 + t * .04) * .8 + Math.cos(i * .031 - j * .047 - t * .03) * .9;
+    const g = []; for (let j = 0; j < rows; j++) { const r = []; for (let i = 0; i < cols; i++) r.push(f(i, j)); g.push(r); }
+    x.lineWidth = dpr;
+    for (let lv = -2.4; lv <= 2.4; lv += .3) {
+      const major = Math.abs(lv % 1.2) < .01;
+      x.strokeStyle = `rgba(${rgb},${light ? (major ? .16 : .08) : (major ? .12 : .055)})`;
+      x.beginPath();
+      for (let j = 0; j < rows - 1; j++) for (let i = 0; i < cols - 1; i++) {
+        const a = g[j][i], b = g[j][i + 1], cc = g[j + 1][i + 1], d = g[j + 1][i], pts = [];
+        const e = (p, q, P, Q) => { if ((p - lv) * (q - lv) < 0) { const k = (lv - p) / (q - p); pts.push([P[0] + (Q[0] - P[0]) * k, P[1] + (Q[1] - P[1]) * k]); } };
+        const A = [i * s, j * s], B = [(i + 1) * s, j * s], C = [(i + 1) * s, (j + 1) * s], D = [i * s, (j + 1) * s];
+        e(a, b, A, B); e(b, cc, B, C); e(cc, d, C, D); e(d, a, D, A);
+        if (pts.length >= 2) { x.moveTo(pts[0][0], pts[0][1]); x.lineTo(pts[1][0], pts[1][1]); }
+        if (pts.length === 4) { x.moveTo(pts[2][0], pts[2][1]); x.lineTo(pts[3][0], pts[3][1]); }
+      }
+      x.stroke();
+    }
   }
-  const nowLocal = (() => { const d = new Date(), p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; })();
-  const me = state.profiles.find(p => p.user_id === session.user.id);
+  function loop(now) { if (!still.matches && !document.hidden && now - last > 42) { draw(now); last = now; } requestAnimationFrame(loop); }
+  size(); requestAnimationFrame(loop);
+  let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { size(); draw(performance.now()); }, 150); });
+  return { colours() { rgb = getComputedStyle(document.documentElement).getPropertyValue("--contour").trim() || rgb; light = document.documentElement.dataset.palette === "parchment"; draw(performance.now()); } };
+})();
+let _pal = null; try { _pal = localStorage.getItem("atlas_palette"); } catch {}
+applyPalette(_pal || "brass");
+
+/* ---------------- Shell ---------------- */
+const IC = {
+  overview: '<circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/>',
+  finances: '<path d="M3 9l9-5 9 5"/><path d="M5 9v9M9.5 9v9M14.5 9v9M19 9v9"/><path d="M3 20h18"/>',
+  market: '<path d="M3 5h18l-2 9H6z"/><path d="M6 14l-1 4h14"/><circle cx="8" cy="20.5" r="1"/><circle cx="17" cy="20.5" r="1"/>',
+  stock: '<path d="M4 8l8-4 8 4-8 4z"/><path d="M4 8v8l8 4 8-4V8"/><path d="M12 12v8"/>',
+  inventory: '<rect x="4" y="7" width="16" height="13" rx="2"/><path d="M9 7V5h6v2"/><path d="M4 12h16"/>',
+  flights: '<path d="M2.5 13.5l19-7-5 15-4-6z"/><path d="M12.5 15.5l9-9"/>',
+  museum: '<rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M8 15l3-3.5 2.5 2.5L16 11l2 4"/><circle cx="9" cy="9" r="1.3"/>',
+  rent: '<path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/><path d="M10 20v-6h4v6"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/>'
+};
+const VIEWS = { overview: "Overview", finances: "Finances", market: "Item Market", stock: "Stock", inventory: "Inventory", flights: "Flights", museum: "Museum", rent: "Rent", settings: "Settings" };
+const ROSE = `<svg viewBox="0 0 48 48" aria-hidden="true">
+  <circle cx="24" cy="24" r="21" fill="none" stroke="var(--accent)" stroke-width="1.2" opacity=".55"/>
+  <circle cx="24" cy="24" r="15" fill="none" stroke="var(--accent)" stroke-width=".8" opacity=".35"/>
+  <path d="M24 4 L27 24 L24 44 L21 24 Z" fill="var(--accent)"/><path d="M4 24 L24 21 L44 24 L24 27 Z" fill="var(--accent2)" opacity=".55"/>
+  <path d="M24 4 L27 24 L24 24 Z" fill="var(--accent2)"/><circle cx="24" cy="24" r="2.2" fill="var(--side)" stroke="var(--accent2)" stroke-width="1"/></svg>`;
+function currentView() { const h = location.hash.slice(1); return VIEWS[h] ? h : "overview"; }
+function shell(sub, inner, actions = "") {
+  const view = currentView();
+  const goalsDue = (state.goals || []).filter(g => g.kind === "stock" && g.due && new Date(g.due) - Date.now() < 3 * 86400000).length;
+  $app.innerHTML = `
+    <aside>
+      <div class="brand">${ROSE}<div><h1>Atlas</h1><p>Bella &amp; Riven Ventures</p></div></div>
+      <nav aria-label="Sections">${Object.entries(VIEWS).map(([k, v]) =>
+        `<a href="#${k}" ${k === view ? 'aria-current="page"' : ""}><svg viewBox="0 0 24 24">${IC[k]}</svg>${v}${k === "stock" && goalsDue ? `<span class="count">${goalsDue}</span>` : ""}</a>`).join("")}</nav>
+      <div class="sidefoot" id="liveFoot"></div>
+    </aside>
+    <main><div class="inner">
+      <div class="pagehead"><div><h2>${VIEWS[view]}</h2>${sub ? `<p>${sub}</p>` : ""}</div>${actions}</div>
+      ${inner}
+    </div></main>`;
+  liveFoot();
+  window.scrollTo?.({ top: 0 });
+}
+function render() {
+  const v = currentView();
+  ({ overview: viewOverview, finances: viewFinances, market: viewMarket, stock: viewStock, inventory: viewInventory,
+     flights: viewFlights, museum: viewMuseum, rent: viewRent, settings: viewSettings })[v]();
+}
+const needSql = what => `<div class="card note-card"><b>One more step:</b> run the Atlas SQL in Supabase (SQL Editor) to turn on ${what}.</div>`;
+const ring = (pct, label, color = "var(--in)") => `<svg class="ring" viewBox="0 0 100 100" role="img" aria-label="${Math.round(pct)}%">
+  <circle cx="50" cy="50" r="42" fill="none" stroke="var(--line)" stroke-width="8"/>
+  <circle cx="50" cy="50" r="42" fill="none" stroke="${color}" stroke-width="8" stroke-linecap="round" stroke-dasharray="263.9" stroke-dashoffset="${263.9 * (1 - Math.min(100, pct) / 100)}" transform="rotate(-90 50 50)"/>
+  <text x="50" y="55" text-anchor="middle" fill="var(--text)" font-family="IBM Plex Mono,monospace" font-size="16">${label}</text></svg>`;
+
+/* ---------------- Overview ---------------- */
+function rentInfo() {
+  const rent = state.settings.rent || { amount: 12000000, every_days: 3, next_due: null };
+  const { total } = wealth();
+  const owed = state.shares.filter(s => s.status === "pending").reduce((a, s) => a + Number(s.payout), 0);
+  const free = total - owed, due = rent.next_due ? new Date(rent.next_due) : null;
+  return { rent, free, owed, due, pct: rent.amount ? Math.max(0, free / rent.amount * 100) : 0, enough: free >= rent.amount };
+}
+function goalProgress(g) {
+  const id = g.item_id || itemIdByName(g.item_name);
+  const match = h => (id && +h.item_id === +id) || String(h.item_name || "").toLowerCase() === g.item_name.toLowerCase();
+  const disp = (state.holdings || []).filter(h => h.place === "display" && match(h)).reduce((a, h) => a + h.qty, 0);
+  const inv = (state.holdings || []).filter(h => h.place === "inv" && match(h)).reduce((a, h) => a + h.qty, 0);
+  return { id, have: disp, inv, pct: Math.min(100, disp / g.target * 100), left: Math.max(0, g.target - disp) };
+}
+function viewOverview() {
+  const w = wealth(), f = todayFlows(), r = rentInfo();
+  const net = f.in - f.out;
+  const ps = state.profiles;
+  const goals = (state.goals || []).filter(g => g.kind === "stock").slice(0, 3);
+  const latest = statementRows().filter(x => !x.internal).slice(0, 6);
+  shell(`${new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" })} · TCT ${new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" })}`, `
+    <section class="card hero">
+      <div>
+        <div class="label">Total money · wallets + stocks</div>
+        <div class="big num">${money(w.total)}</div>
+        <div class="delta ${net < 0 ? "out" : "in"}">${net < 0 ? "▼" : "▲"} ${money(Math.abs(net))} today</div>
+      </div>
+      <div class="split">
+        <div class="row"><span class="dot" style="background:var(--accent)"></span><span class="who">Stocks</span><span class="num">${short(w.stocks)}</span></div>
+        <div class="row"><span class="dot" style="background:var(--in)"></span><span class="who">Wallets</span><span class="num">${short(w.wallets)}</span></div>
+        <div class="bar2" aria-hidden="true"><b style="width:${w.total ? w.stocks / w.total * 100 : 0}%;background:var(--accent)"></b><b style="width:${w.total ? w.wallets / w.total * 100 : 0}%;background:var(--in)"></b></div>
+        <div class="who">${ps.map(p => `${esc(p.torn_name || "?")} ${short(Number(p.money || 0) + Number(p.stocks_value || 0))}`).join(" · ") || "Sync to read wallets and stocks"}</div>
+      </div>
+    </section>
+    <div class="grid3">
+      <a class="card stat" href="#finances"><div class="label">Money in today</div><span class="num in">+${money(f.in)}</span><small>${f.sales} sale${f.sales === 1 ? "" : "s"}</small></a>
+      <a class="card stat" href="#finances"><div class="label">Money out today</div><span class="num out">−${money(f.out)}</span><small>${f.buys} purchase${f.buys === 1 ? "" : "s"}${f.mugs ? ` · ${f.mugs} mugging${f.mugs === 1 ? "" : "s"}` : ""}</small></a>
+      <a class="card stat" href="#finances"><div class="label">Net today</div><span class="num ${net < 0 ? "out" : ""}">${money(net)}</span><small>in − out</small></a>
+    </div>
+    <div class="two">
+      <div class="stack">
+        <a class="card rentmini" href="#rent">
+          <h3>Next rent</h3>
+          <div class="ringwrap">${ring(r.pct, r.pct >= 100 ? "100%" : Math.floor(r.pct) + "%", r.enough ? "var(--in)" : "var(--accent)")}
+            <div><div class="num big2">${money(r.rent.amount)}</div><p>${r.due ? (r.due > Date.now() ? `Due in ${dur((r.due - Date.now()) / 1000)}` : "Overdue") : "Set the due date"} · ${r.enough ? "covered" : short(r.rent.amount - r.free) + " to go"}</p></div></div>
+        </a>
+        <section class="card">
+          <div class="head"><h3>Stock goals</h3><a class="more" href="#stock">All goals →</a></div>
+          ${goals.length ? `<div class="glist">${goals.map(g => { const p = goalProgress(g);
+            return `<div class="gmini">${thumb(p.id)}<div><b>${esc(g.item_name)}</b><div class="bar"><i style="width:${p.pct}%"></i></div><span class="meta">${p.have} / ${g.target}${g.due ? ` · by ${new Date(g.due).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}` : ""}</span></div></div>`; }).join("")}</div>`
+            : `<p class="muted">No goals yet. Set one on the Stock page, like 20 Xanax by 20 Dec.</p>`}
+        </section>
+        <a class="card" href="#flights">
+          <div class="head"><h3>Who's where</h3><span class="more">Flights →</span></div>
+          <div class="glist">${ps.map(p => { const t = travelState(p);
+            return `<div class="gmini"><span class="av big">${esc((p.torn_name || "?")[0])}</span><div><b>${esc(p.torn_name)}</b><span class="meta">${esc(t.label)}${t.kind === "flying" ? ` · <span data-count="${t.t.arrival}">${dur(t.left)}</span> left` : t.sub ? " · " + esc(t.sub) : ""}</span></div></div>`; }).join("") || `<p class="muted">Sync to see travel.</p>`}</div>
+        </a>
+      </div>
+      <section class="card">
+        <div class="head"><h3>Latest activity</h3><a class="more" href="#finances">Full statement →</a></div>
+        <div class="slist">${latest.length ? latest.map(x => stmtLine(x, { tags: false })).join("") : `<p class="muted">Nothing yet. Activity appears here after the first sync.</p>`}</div>
+      </section>
+    </div>`);
+}
+
+/* ---------------- Finances ---------------- */
+let finFilter = { period: "7", dir: "all", internal: false };
+function viewFinances() {
+  const w = wealth();
+  const since = finFilter.period === "today" ? dayRange(todayStr()).from : finFilter.period === "all" ? 0 : nowTs() - (+finFilter.period) * 86400;
+  let rows = statementRows().filter(r => r.ts >= since);
+  if (!finFilter.internal) rows = rows.filter(r => !r.internal);
+  const isMug = r => r.method === "Mugging";
+  const totIn = rows.filter(r => r.dir === "in").reduce((a, r) => a + r.amount, 0);
+  const totOut = rows.filter(r => r.dir === "out" && !isMug(r)).reduce((a, r) => a + r.amount, 0);
+  const mugs = rows.filter(isMug), totMug = mugs.reduce((a, r) => a + r.amount, 0);
+  const byTag = new Map(); for (const r of rows.filter(r => r.dir === "out" && !isMug(r))) byTag.set(r.tag, (byTag.get(r.tag) || 0) + r.amount);
+  if (finFilter.dir !== "all") rows = rows.filter(r => r.dir === finFilter.dir);
+  const days = new Map(); for (const r of rows) { const k = fmtDay(r.ts); (days.get(k) || days.set(k, []).get(k)).push(r); }
+  const me = meProfile();
   const opt = (list, sel) => list.map(v => `<option ${v === sel ? "selected" : ""}>${esc(v)}</option>`).join("");
-  shell(`
-    ${stocksPanel(0, true)}
+  const accts = state.profiles;
+  shell("The bank of Bella & Riven: every coin in and out, plus what sits in stocks.", `
+    <section class="card accounts">
+      ${accts.map(p => `<div class="acc">
+        <div class="acc-h"><span class="av big">${esc((p.torn_name || "?")[0])}</span><div><b>${esc(p.torn_name)}</b><span class="meta">synced ${p.synced_ts ? ago(+p.synced_ts) : "never"}</span></div></div>
+        <div class="acc-n"><span class="label">Wallet</span><span class="num">${money(p.money)}</span></div>
+        <div class="acc-n"><span class="label">Stocks</span><span class="num" title="${esc((p.stocks || []).map(h => `${h.acronym || h.name}: ${num(h.shares)} shares · ${money(h.value)}`).join("\n"))}">${money(p.stocks_value)}</span></div>
+      </div>`).join("")}
+      <div class="acc total"><div class="label">Together</div><div class="num big2">${money(w.total)}</div><span class="meta">${short(w.wallets)} wallets · ${short(w.stocks)} stocks</span></div>
+    </section>
 
-    <form class="panel card" id="manualForm">
-      <div class="card-head"><h2>Add an entry</h2><span class="sub">for trades and anything the logs don't show</span></div>
-      ${state.manual === null ? `<p class="status err">Run the new SQL for the Money tab in Supabase to enable manual entries.</p>` : ""}
-      <div class="row">
-        <div class="seg" role="radiogroup" aria-label="Direction">
-          <label class="segbtn in"><input type="radio" name="mdir" value="in" checked> ↑ Money in</label>
-          <label class="segbtn out"><input type="radio" name="mdir" value="out"> ↓ Money out</label>
-        </div>
-        <label for="mAmt">Amount<input id="mAmt" type="number" min="1" step="1" required placeholder="2500000" style="width:150px"></label>
-        <label for="mDesc" style="flex:1 1 260px">What happened<input id="mDesc" required maxlength="200" placeholder="Traded 10 Xanax with Lord for cash"></label>
-      </div>
-      <div class="row">
-        <label for="mTag">Tag<select id="mTag">${opt(TAGS, "Trade")}</select></label>
-        <label for="mMethod">Method<select id="mMethod">${opt(METHODS, "Trade")}</select></label>
-        <label for="mAcct">Account<select id="mAcct">${opt(["Collector's Fix", ...state.profiles.map(p => p.torn_name).filter(Boolean)], me?.torn_name || "Collector's Fix")}</select></label>
-        <label for="mWhen">When<input id="mWhen" type="datetime-local" value="${nowLocal}"></label>
-        <button class="go" type="submit" ${state.manual === null ? "disabled" : ""}>Add entry</button>
+    <div class="toolbar">
+      <div class="seg" role="group" aria-label="Period">${[["today", "Today"], ["7", "7 days"], ["30", "30 days"], ["all", "All"]].map(([v, l]) => `<button type="button" data-period="${v}" aria-pressed="${finFilter.period === v}">${l}</button>`).join("")}</div>
+      <div class="seg" role="group" aria-label="Direction">${[["all", "All"], ["in", "In"], ["out", "Out"]].map(([v, l]) => `<button type="button" data-dir="${v}" aria-pressed="${finFilter.dir === v}">${l}</button>`).join("")}</div>
+      <label class="check"><input id="fInt" type="checkbox" ${finFilter.internal ? "checked" : ""}> show moves between accounts and stocks</label>
+    </div>
+    <div class="grid4">
+      <div class="card stat"><div class="label">Money in</div><span class="num in">+${money(totIn)}</span></div>
+      <div class="card stat"><div class="label">Money out</div><span class="num out">−${money(totOut)}</span><small>${[...byTag].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t, v]) => `${esc(t)} ${short(v)}`).join(" · ") || "nothing spent"}</small></div>
+      <div class="card stat"><div class="label">Muggings</div><span class="num out">−${money(totMug)}</span><small>${mugs.length} time${mugs.length === 1 ? "" : "s"}</small></div>
+      <div class="card stat"><div class="label">Balance</div><span class="num ${totIn - totOut - totMug < 0 ? "out" : "in"}">${money(totIn - totOut - totMug)}</span><small>in − out − muggings</small></div>
+    </div>
+
+    <details class="card addentry" ${state.manual === null ? "" : ""}>
+      <summary>Add an entry · trades and anything the logs miss</summary>
+      ${state.manual === null ? `<p class="status err">Run the Money SQL in Supabase to enable manual entries.</p>` : ""}
+      <form id="manualForm" class="formgrid">
+        <div class="seg" role="radiogroup" aria-label="Direction"><label class="segbtn"><input type="radio" name="mdir" value="in" checked><span>↑ Money in</span></label><label class="segbtn"><input type="radio" name="mdir" value="out"><span>↓ Money out</span></label></div>
+        <label>Amount<input id="mAmt" type="number" min="1" step="1" required placeholder="2500000"></label>
+        <label class="grow">What happened<input id="mDesc" required maxlength="200" placeholder="Traded 10 Xanax with Lord for cash"></label>
+        <label>Tag<select id="mTag">${opt(TAGS, "Trade")}</select></label>
+        <label>Method<select id="mMethod">${opt(METHODS, "Trade")}</select></label>
+        <label>Account<select id="mAcct">${opt(["Both", ...accts.map(p => p.torn_name).filter(Boolean)], me?.torn_name || "Both")}</select></label>
+        <label>When<input id="mWhen" type="datetime-local" value="${toLocalInput(new Date())}"></label>
+        <button class="primary" type="submit" ${state.manual === null ? "disabled" : ""}>Add entry</button>
         <span class="status" id="mStatus"></span>
-      </div>
-    </form>
+      </form>
+    </details>
 
-    <section>
-      <div class="card-head" style="margin-bottom:10px"><h3 style="margin:0">Statement</h3>
-        <div class="row">
-          <select id="fPeriod" aria-label="Period">${[["today", "Today"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["all", "Everything"]].map(([v, l]) => `<option value="${v}" ${moneyFilter.period === v ? "selected" : ""}>${l}</option>`).join("")}</select>
-          <select id="fDir" aria-label="Direction">${[["all", "In and out"], ["in", "Money in"], ["out", "Money out"]].map(([v, l]) => `<option value="${v}" ${moneyFilter.dir === v ? "selected" : ""}>${l}</option>`).join("")}</select>
-          <label class="check" for="fInt" style="display:flex;align-items:center;gap:6px;text-transform:none;letter-spacing:0;font:13px var(--f-body);color:var(--fg)"><input id="fInt" type="checkbox" ${moneyFilter.internal ? "checked" : ""}> show moves between your accounts and into/out of stocks</label>
-        </div>
-      </div>
-      <div class="drawers" style="margin-bottom:14px">
-        <div class="panel drawer" style="--c:var(--good)"><h2>Money in</h2><div class="big pos">${money(totIn)}</div><div class="sub">${inCount} entr${inCount === 1 ? "y" : "ies"}</div></div>
-        <div class="panel drawer" style="--c:var(--bad)"><h2>Money out</h2><div class="big neg">${totOut ? "−" : ""}${money(totOut)}</div>
-          <div class="sub">${[...byTag].sort((a, b) => b[1] - a[1]).map(([t, v]) => `${esc(t)} ${money(v)}`).join(" · ") || "nothing spent"}</div></div>
-        <div class="panel drawer" style="--c:var(--rust)"><h2>Muggings</h2><div class="big neg">${totMug ? "−" : ""}${money(totMug)}</div>
-          <div class="sub">${mugRows.length} mugging${mugRows.length === 1 ? "" : "s"}</div></div>
-        <div class="panel drawer" style="--c:var(--neon)"><h2>Total balance</h2><div class="big ${balance < 0 ? "neg" : "pos"}">${balance < 0 ? "−" : ""}${money(Math.abs(balance))}</div><div class="sub">in − out − muggings for this period</div></div>
-      </div>
-      <div class="panel statement">${days.size ? [...days].map(([day, list]) => {
-        const dIn = list.filter(r => r.dir === "in").reduce((a, r) => a + r.amount, 0), dOut = list.filter(r => r.dir === "out").reduce((a, r) => a + r.amount, 0);
-        return `<div class="sday"><span>${day}</span><span class="sub"><span class="pos">+${money(dIn)}</span> · <span class="neg">−${money(dOut)}</span></span></div>
-          ${list.map(r => `<div class="sline ${r.dir}${r.internal ? " internal" : ""}">
-            <span class="arrow" aria-hidden="true">${r.dir === "in" ? "↑" : "↓"}</span>
-            <div class="swhat"><b>${esc(r.what)}</b>
-              <span class="sub">${fmtTime(r.ts)} · ${esc(r.method)}${r.account ? " · " + esc(r.account) : ""}${r.note ? " · " + esc(r.note) : ""}</span></div>
-            <span class="tag">${esc(r.tag)}</span>
-            <span class="samt">${r.dir === "in" ? "+" : "−"}${money(r.amount)}</span>
-            ${r.manual ? `<button class="ghost small" data-del="${r.manual}" type="button" aria-label="Delete entry">✕</button>` : `<span class="spacer"></span>`}
-          </div>`).join("")}`;
-      }).join("") : `<div class="empty">Nothing in this period. Sync to read purchases and sales, or add an entry above.</div>`}</div>
-      <p class="note" style="margin-top:10px">Sales and purchases come from the Torn logs of every synced account. Money moved between RivenCross and BellaTricks, and money moved into or out of stocks, is hidden by default because it stays yours. Your wallets and stocks above already reflect everything here.</p>
-    </section>`);
-
-  const pick = () => { moneyFilter = { period: document.getElementById("fPeriod").value, dir: document.getElementById("fDir").value, internal: document.getElementById("fInt").checked }; render(); };
-  ["fPeriod", "fDir", "fInt"].forEach(id => document.getElementById(id).onchange = pick);
+    <section class="card statement">${days.size ? [...days].map(([day, list]) => {
+      const dIn = list.filter(r => r.dir === "in").reduce((a, r) => a + r.amount, 0), dOut = list.filter(r => r.dir === "out").reduce((a, r) => a + r.amount, 0);
+      return `<div class="sday"><span>${day}</span><span><span class="in">+${short(dIn)}</span> · <span class="out">−${short(dOut)}</span></span></div>${list.map(r => stmtLine(r, { del: true })).join("")}`;
+    }).join("") : `<p class="muted pad">Nothing in this period.</p>`}</section>`);
+  $app.querySelectorAll("[data-period]").forEach(b => b.onclick = () => { finFilter.period = b.dataset.period; render(); });
+  $app.querySelectorAll("[data-dir]").forEach(b => b.onclick = () => { finFilter.dir = b.dataset.dir; render(); });
+  document.getElementById("fInt").onchange = e => { finFilter.internal = e.target.checked; render(); };
   document.getElementById("manualForm").onsubmit = async ev => {
     ev.preventDefault();
-    const st = document.getElementById("mStatus");
-    const when = document.getElementById("mWhen").value;
+    const st = document.getElementById("mStatus"), when = document.getElementById("mWhen").value;
     const row = { ts: when ? Math.floor(new Date(when).getTime() / 1000) : nowTs(), direction: document.querySelector('input[name="mdir"]:checked').value,
       amount: Math.round(+document.getElementById("mAmt").value), description: document.getElementById("mDesc").value.trim(),
       tag: document.getElementById("mTag").value, method: document.getElementById("mMethod").value, account: document.getElementById("mAcct").value, created_by: session.user.email };
@@ -774,288 +957,231 @@ function viewMoney() {
   });
 }
 
-/* ---------------- Bazaar listings ---------------- */
-function viewBazaar() {
-  let names = {};
-  try { names = JSON.parse(LS.get("cf_items") || "null")?.items || {}; } catch {}
-  const nameOf = id => { const p = state.profiles.find(p => +p.torn_id === +id); return p?.torn_name || TEAM[+id] || `#${id}`; };
-  const rows = state.stock.filter(s => s.bazaar_qty > 0);
-  const accounts = [...new Set(rows.map(r => r.account_id))];
-  const supLeft = new Map();
-  for (const b of computeBatches().filter(b => !b.closed && !b.removed && b.toSell > b.sold)) {
-    const m = supLeft.get(b.item_id) || new Map(); m.set(b.sup.name, (m.get(b.sup.name) || 0) + b.toSell - b.sold); supLeft.set(b.item_id, m);
-  }
-  const hasPrice = rows.some(r => Number(r.bazaar_price) > 0);
-  const totalQty = rows.reduce((a, r) => a + r.bazaar_qty, 0);
-  const totalVal = rows.reduce((a, r) => a + r.bazaar_qty * (Number(r.bazaar_price) || 0), 0);
-  const updated = rows.length ? new Date(Math.max(...rows.map(r => new Date(r.updated_at).getTime()))) : null;
-  shell(`
-    <div class="drawers">
-      <div class="panel drawer" style="--c:var(--neon)"><h2>Items listed</h2><div class="big">${totalQty.toLocaleString("en-US")}</div><div class="sub">${rows.length} different item${rows.length === 1 ? "" : "s"}</div></div>
-      <div class="panel drawer" style="--c:var(--teal)"><h2>Listed value</h2><div class="big">${hasPrice ? money(totalVal) : "—"}</div><div class="sub">at your bazaar prices</div></div>
-      <div class="panel drawer" style="--c:var(--rust)"><h2>Last read</h2><div class="big" style="font-size:22px">${updated ? updated.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : "—"}</div><div class="sub">${updated ? updated.toLocaleDateString("en-GB") : "Sync to read the bazaar"}</div></div>
+/* ---------------- Item Market ---------------- */
+function viewMarket() {
+  const listed = state.stock.filter(s => s.im_qty > 0);
+  const accts = [...new Set(listed.map(s => s.account_id))];
+  const sold = state.events.filter(e => e.kind === "im_sale").slice(0, 60);
+  const { from } = dayRange(todayStr());
+  const soldToday = sold.filter(e => e.ts >= from).reduce((a, e) => a + e.qty, 0);
+  shell("What's listed on the Item Market and what sold. Money from these sales is on Finances.", `
+    <div class="grid3">
+      <div class="card stat"><div class="label">Listings</div><span class="num">${listed.length}</span><small>different items</small></div>
+      <div class="card stat"><div class="label">Units listed</div><span class="num">${num(listed.reduce((a, s) => a + s.im_qty, 0))}</span></div>
+      <div class="card stat"><div class="label">Sold today</div><span class="num in">${num(soldToday)}</span><small>units</small></div>
     </div>
-    ${accounts.length ? accounts.map(acc => {
-      const list = rows.filter(r => r.account_id === acc).sort((a, b) => (b.bazaar_qty * (b.bazaar_price || 0)) - (a.bazaar_qty * (a.bazaar_price || 0)) || a.item_name.localeCompare(b.item_name));
-      return `<section><h3>${esc(nameOf(acc))}'s bazaar</h3><div class="panel tbl"><table>
-        <thead><tr><th>Item</th><th class="n">Qty</th><th class="n">Your price</th><th class="n">Market value</th><th class="n">Total</th><th>From suppliers</th></tr></thead>
-        <tbody>${list.map(r => {
-          const mv = names[r.item_id]?.value, pr = Number(r.bazaar_price) || 0, lot = supLeft.get(r.item_id);
-          const diff = pr && mv ? Math.round((pr / mv - 1) * 100) : null;
-          return `<tr><td>${esc(r.item_name)}</td><td class="n">${r.bazaar_qty}</td>
-            <td class="n">${pr ? money(pr) : "—"}${diff != null ? ` <span class="sub ${diff > 0 ? "pos" : diff < 0 ? "neg" : ""}">${diff > 0 ? "+" : ""}${diff}%</span>` : ""}</td>
-            <td class="n">${mv ? money(mv) : "—"}</td><td class="n">${pr ? money(pr * r.bazaar_qty) : "—"}</td>
-            <td class="sub">${lot ? [...lot].map(([n, q]) => `${esc(n)} ${q}`).join(" · ") : "—"}</td></tr>`;
-        }).join("")}</tbody></table></div></section>`;
-    }).join("") : `<div class="panel empty">Nothing listed, or no sync yet. The bazaar is read from the account it belongs to, so BellaTricks needs to sync for her bazaar to show here.</div>`}
-    <p class="note">This is a snapshot from the last sync of each account, so it works while you travel. Market value comes from Torn and is refreshed once a day on this browser. "From suppliers" counts units of open supplier lots that are still unsold.</p>`);
+    ${accts.length ? accts.map(a => `<section class="card"><h3>${esc(acctName(a))}'s listings</h3>
+      <div class="tiles">${listed.filter(s => s.account_id === a).sort((x, y) => x.item_name.localeCompare(y.item_name)).map(s =>
+        `<div class="tile">${thumb(s.item_id, "", "lg")}<b>${esc(s.item_name)}</b><span class="qty">× ${num(s.im_qty)}</span></div>`).join("")}</div></section>`).join("")
+      : `<section class="card"><p class="muted">Nothing listed on the Item Market right now.</p></section>`}
+    <section class="card"><h3>Recently sold</h3>
+      <div class="slist">${sold.length ? sold.map(e => `<div class="sline in">${thumb(e.item_id, "in")}<div class="swhat"><b>${e.qty}× ${esc(e.item_name)}</b><span class="meta">${esc(acctName(e.account_id))} · ${fmtDay(e.ts)} ${fmtTime(e.ts)}</span></div><span class="meta">${ago(e.ts)}</span></div>`).join("")
+        : `<p class="muted">No Item Market sales yet.</p>`}</div></section>`);
 }
 
-/* ---------------- Payouts (alerts) ---------------- */
-const paySel = new Set();
-function viewAlerts() {
-  const lotById = new Map(state.lots.map(l => [l.id, l]));
-  const pend = state.shares.filter(s => s.status === "pending");
-  const paid = state.shares.filter(s => s.status === "paid").slice(0, 30);
-  for (const id of [...paySel]) if (!pend.some(s => s.id === id)) paySel.delete(id);
-  const owedBy = new Map();
-  for (const s of pend) owedBy.set(s.supplier_name, (owedBy.get(s.supplier_name) || 0) + Number(s.payout));
-  const line = s => {
-    const l = lotById.get(s.lot_id) || {};
-    const pick = s.status === "pending" ? `<label class="pick" title="Select"><input type="checkbox" data-sel="${s.id}" ${paySel.has(s.id) ? "checked" : ""} aria-label="Select this payout"></label>` : "";
-    return `<div class="alert ${s.status}${paySel.has(s.id) ? " picked" : ""}">
-      ${pick}
-      <div class="msg"><span class="dot"></span><b>${l.sold_qty ?? "?"} ${esc(l.item_name || "items")}</b> sold out.
-        ${s.status === "pending" ? "Pay" : "Paid"} <b>${esc(s.supplier_name)}</b> for ${s.qty} unit${s.qty === 1 ? "" : "s"}:
-        <b class="amt">${money(s.payout)}</b>
-        <div class="sub">Lot revenue ${money(l.revenue)} · his share ${money(s.gross_share)} − your ${Number(s.rate)}% · closed ${new Date(l.closed_ts * 1000).toLocaleDateString("en-GB")}${s.paid_at ? ` · paid ${new Date(s.paid_at).toLocaleDateString("en-GB")} by ${esc(s.paid_by || "")}` : ""}</div>
-      </div>
-      ${s.status === "pending" ? `<button class="ok small" data-pay="${s.id}" type="button">Mark paid</button>` : `<button class="ghost small" data-unpay="${s.id}" type="button">Undo</button>`}
-    </div>`;
-  };
-  const sel = pend.filter(s => paySel.has(s.id));
-  const selTotal = sel.reduce((a, s) => a + Number(s.payout), 0);
-  const selBy = new Map(); for (const s of sel) selBy.set(s.supplier_name, (selBy.get(s.supplier_name) || 0) + Number(s.payout));
-  shell(`
-    <div class="drawers">
-      <div class="panel drawer" style="--c:var(--bad)"><h2>Still to pay</h2><div class="big neg">${money(pend.reduce((a, s) => a + Number(s.payout), 0))}</div>
-        <div class="sub">${pend.length} pending payout${pend.length === 1 ? "" : "s"}</div></div>
-      ${[...owedBy].map(([n, v]) => `<div class="panel drawer" style="--c:var(--rust)"><h2>${esc(n)}</h2><div class="big">${money(v)}</div><div class="sub">owed · <button class="linkbtn" type="button" data-selsup="${esc(n)}">select all</button></div></div>`).join("")}
-    </div>
-    ${pend.length ? `<div class="panel paybar ${sel.length ? "active" : ""}">
-      <div class="paysum">
-        <span class="sub">${sel.length ? `${sel.length} SELECTED · SEND` : "SELECT PAYOUTS TO ADD THEM UP"}</span>
-        <div class="big" id="selTotal">${money(selTotal)}</div>
-        <div class="sub">${[...selBy].map(([n, v]) => `${esc(n)}: ${money(v)}`).join(" · ")}</div>
-      </div>
-      <div class="row">
-        <button class="ghost small" type="button" data-selall>${sel.length === pend.length ? "Clear" : "Select all"}</button>
-        <button class="ghost small" type="button" data-copy ${sel.length ? "" : "disabled"}>Copy amount</button>
-        <button class="ok small" type="button" data-paysel ${sel.length ? "" : "disabled"}>Mark selected as paid</button>
-      </div>
-      ${selBy.size > 1 ? `<p class="note">These go to ${selBy.size} different suppliers, so send each one their own amount.</p>` : ""}
-    </div>` : ""}
-    <section><h3>Pending</h3><div class="alerts">${pend.length ? pend.map(line).join("") : `<div class="panel empty">Nothing to pay. When a lot with supplier items sells out, it shows up here in red.</div>`}</div></section>
-    <section><h3>Paid recently</h3><div class="alerts">${paid.length ? paid.map(line).join("") : `<div class="panel empty">No payouts marked as paid yet.</div>`}</div></section>`);
-  $app.querySelectorAll("[data-pay]").forEach(b => b.onclick = () => setPaid(+b.dataset.pay, true));
-  $app.querySelectorAll("[data-unpay]").forEach(b => b.onclick = () => setPaid(+b.dataset.unpay, false));
-  $app.querySelectorAll("[data-sel]").forEach(c => c.onchange = () => { c.checked ? paySel.add(+c.dataset.sel) : paySel.delete(+c.dataset.sel); render(); });
-  $app.querySelectorAll("[data-selsup]").forEach(b => b.onclick = () => { for (const s of pend) if (s.supplier_name === b.dataset.selsup) paySel.add(s.id); render(); });
-  const all = $app.querySelector("[data-selall]");
-  if (all) all.onclick = () => { if (sel.length === pend.length) paySel.clear(); else pend.forEach(s => paySel.add(s.id)); render(); };
-  const copy = $app.querySelector("[data-copy]");
-  if (copy) copy.onclick = async () => {
-    const txt = String(Math.round(selTotal));
-    try { await navigator.clipboard.writeText(txt); copy.textContent = "Copied " + money(selTotal); }
-    catch { const r = document.createRange(); r.selectNodeContents(document.getElementById("selTotal")); getSelection().removeAllRanges(); getSelection().addRange(r); copy.textContent = "Selected, press ⌘C"; }
-  };
-  const ps = $app.querySelector("[data-paysel]");
-  if (ps) ps.onclick = async () => {
-    if (ps.dataset.confirm !== "1") { ps.dataset.confirm = "1"; ps.textContent = `Confirm: mark ${sel.length} as paid`; return; }
-    ps.disabled = true;
-    await sb.from("lot_shares").update({ status: "paid", paid_at: new Date().toISOString(), paid_by: session.user.email }).in("id", sel.map(s => s.id));
-    paySel.clear(); await loadAll(); render();
-  };
-}
-async function setPaid(id, paid) {
-  await sb.from("lot_shares").update(paid ? { status: "paid", paid_at: new Date().toISOString(), paid_by: session.user.email } : { status: "pending", paid_at: null, paid_by: null }).eq("id", id);
-  await loadAll(); render();
-}
-
-/* ---------------- Lots ---------------- */
-function viewLots() {
-  const batches = computeBatches();
-  const open = batches.filter(b => !b.closed && !b.removed);
-  const removed = batches.filter(b => b.removed && !b.closed);
-  const shareByLot = new Map();
-  for (const s of state.shares) (shareByLot.get(s.lot_id) || shareByLot.set(s.lot_id, []).get(s.lot_id)).push(s);
-  const fmtD = ts => new Date(ts * 1000).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
-  const newLots = state.lots.filter(l => l.batch_id);
-  shell(`
-    <p class="note">Each shipment a supplier sends is its own lot. Sales of that item made after it arrived count towards it, oldest shipment first. When all its units are sold the lot closes and his share goes to Payouts. A new shipment always starts a new lot. Items from RivenCross, BellaTricks or anyone who isn't a registered supplier are Collector's Fix stock.</p>
-    ${state.overrides === null ? `<p class="status err">Run the SQL for lot editing in Supabase to enable editing.</p>` : ""}
-    <section><h3>In progress</h3><div class="grid2">${open.length ? open.map(b => {
-      const pct = b.toSell ? Math.min(100, Math.round(b.sold / b.toSell * 100)) : 0;
-      const share = Math.round(b.revenue * (1 - Number(b.sup.rate) / 100));
-      return `<div class="panel card" data-batch="${esc(b.id)}" data-item="${b.item_id}">
-        <div class="card-head"><h2>${esc(b.item_name)}</h2><span class="sub">${esc(b.sup.name)} · received ${fmtD(b.ts)}</span></div>
-        <div class="bar ${b.done ? "full" : ""}"><i style="width:${pct}%"></i></div>
-        <div class="kv"><div><span>Sold</span><b>${b.sold} / ${b.toSell}</b></div><div><span>Revenue so far</span><b>${money(b.revenue)}</b></div>
-          <div><span>His share so far</span><b>${money(share)}</b></div><div><span>Your ${Number(b.sup.rate)}%</span><b>${money(b.revenue - share)}</b></div></div>
-        <div class="sub">${b.edited ? `Units edited (logs say ${b.logged}) · ` : ""}${b.kept ? `${b.kept} kept, not for sale · ` : ""}${b.done ? "Sold out · closes after every account syncs" : `${b.toSell - b.sold} left to sell`}</div>
-        ${state.overrides === null ? "" : `<details class="lotedit"><summary>Edit</summary>
-          <div class="row" style="margin-top:10px">
-            <label>Units he sent<input type="number" min="0" value="${b.qty}" data-q style="width:100px"></label>
-            <label>Kept, not for sale<input type="number" min="0" value="${b.kept}" data-kept style="width:110px"></label>
-            <button class="go small" type="button" data-save>Save</button>
-            <button class="ghost small" type="button" data-remove>Remove this lot</button>
-          </div>
-          <p class="note" style="margin-top:8px">Kept units are left out, so the lot closes once the rest is sold. Removing the lot stops it counting; its sales go back to Collector's Fix.</p>
-        </details>`}
-      </div>`;
-    }).join("") : `<div class="panel empty">No open lots. A lot appears when a registered supplier sends you items.</div>`}</div></section>
-    ${removed.length ? `<section><h3>Removed</h3><div class="panel tbl"><table><tbody>${removed.map(b => `<tr data-batch="${esc(b.id)}" data-item="${b.item_id}">
-      <td class="t">${fmtD(b.ts)}</td><td>${b.qty}× ${esc(b.item_name)}</td><td>${esc(b.sup.name)}</td><td class="n"><button class="ghost small" type="button" data-restore>Restore</button></td></tr>`).join("")}</tbody></table></div></section>` : ""}
-    <section><h3>Sold out</h3><div class="panel tbl"><table>
-      <thead><tr><th>Received</th><th>Closed</th><th>Item</th><th>Supplier</th><th class="n">Units</th><th class="n">Revenue</th><th class="n">His payout</th><th class="n">You keep</th></tr></thead>
-      <tbody>${newLots.length ? newLots.map(l => { const sh = (shareByLot.get(l.id) || [])[0];
-        return `<tr><td class="t">${new Date(l.opened_ts * 1000).toLocaleDateString("en-GB")}</td><td class="t">${new Date(l.closed_ts * 1000).toLocaleDateString("en-GB")}</td><td>${esc(l.item_name)}</td>
-        <td>${esc(sh?.supplier_name || "")}</td><td class="n">${l.sold_qty}</td><td class="n">${money(l.revenue)}</td>
-        <td class="n ${sh?.status === "paid" ? "pos" : "neg"}">${sh ? money(sh.payout) : "—"}</td><td class="n">${money(l.cf_keeps)}</td></tr>`; }).join("")
-        : `<tr><td colspan="8" class="empty">No supplier lots sold out yet.</td></tr>`}</tbody>
-    </table></div></section>`);
-  const addOv = rows => sb.from("lot_overrides").insert(rows.map(r => ({ ...r, created_ts: nowTs(), created_by: session.user.email })));
-  const done = async res => { await loadAll(); render(); if (res?.error) { const st = document.getElementById("syncStatus"); st.textContent = "Could not save: " + res.error.message; st.className = "status err"; } };
-  for (const el of $app.querySelectorAll("[data-batch]")) {
-    const id = el.dataset.batch, item = +el.dataset.item, b = batches.find(x => x.id === id);
-    const save = el.querySelector("[data-save]");
-    if (save) save.onclick = async () => {
-      const q = Math.max(0, Math.round(+el.querySelector("[data-q]").value || 0)), k = Math.max(0, Math.round(+el.querySelector("[data-kept]").value || 0));
-      const rows = [];
-      if (q !== b.qty) rows.push({ item_id: item, event_id: id, kind: "supplier_qty", qty: q });
-      if (k !== b.kept) rows.push({ item_id: item, event_id: id, kind: "withdraw", qty: k });
-      if (rows.length) done(await addOv(rows));
-    };
-    const rm = el.querySelector("[data-remove]");
-    if (rm) rm.onclick = async () => {
-      if (rm.dataset.confirm !== "1") { rm.dataset.confirm = "1"; rm.textContent = "Click again to remove"; rm.classList.add("danger"); return; }
-      done(await addOv([{ item_id: item, event_id: id, kind: "exclude" }]));
-    };
-    const rs = el.querySelector("[data-restore]");
-    if (rs) rs.onclick = async () => done(await addOv([{ item_id: item, event_id: id, kind: "include" }]));
-  }
-}
-
-/* ---------------- Suppliers ---------------- */
-function viewSuppliers() {
-  const owed = id => state.shares.filter(s => s.supplier_id === id && s.status === "pending").reduce((a, s) => a + Number(s.payout), 0);
-  const paid = id => state.shares.filter(s => s.supplier_id === id && s.status === "paid").reduce((a, s) => a + Number(s.payout), 0);
-  shell(`
-    <form class="panel pad row" id="addSup">
-      <label for="supName">Name<input id="supName" required placeholder="Torn name"></label>
-      <label for="supId">Torn ID<input id="supId" required inputmode="numeric" pattern="[0-9]+" placeholder="1234567"></label>
-      <label for="supRate">Your rate %<input id="supRate" type="number" min="0" max="100" step="0.5" value="10" style="width:100px"></label>
-      <button class="go" type="submit">Add supplier</button>
-      <span class="status" id="supStatus"></span>
-    </form>
-    <div class="grid2">${state.suppliers.length ? state.suppliers.map(s => `
-      <div class="panel card ${s.active ? "" : "inactive"}" data-sup="${s.id}">
-        <div class="card-head"><h2>${esc(s.name)}</h2><a class="sub" href="https://www.torn.com/profiles.php?XID=${s.torn_id}" target="_blank" rel="noopener">[${s.torn_id}]</a></div>
-        <div class="kv">
-          <div><span>Owed now</span><b class="${owed(s.id) ? "neg" : ""}">${money(owed(s.id))}</b></div>
-          <div><span>Paid so far</span><b class="pos">${money(paid(s.id))}</b></div>
-          <div><span>Your rate</span><b>${Number(s.rate)}%</b></div>
-        </div>
-        <div class="row">
-          <label for="rate${s.id}">Change rate %<input id="rate${s.id}" type="number" min="0" max="100" step="0.5" value="${Number(s.rate)}" style="width:100px"></label>
-          <button class="ghost small" data-save="${s.id}" type="button">Save rate</button>
-          <button class="ghost small" data-toggle="${s.id}" type="button">${s.active ? "Deactivate" : "Activate"}</button>
-        </div>
-        <div class="calc">
-          <span class="sub">CALCULATOR</span>
-          <div class="row">
-            <label for="cq${s.id}">Qty<input id="cq${s.id}" type="number" min="0" value="25" style="width:90px"></label>
-            <label for="cp${s.id}">Sale price each<input id="cp${s.id}" type="number" min="0" value="30000" style="width:140px"></label>
-          </div>
-          <div class="out" id="co${s.id}"></div>
-        </div>
-      </div>`).join("") : `<div class="panel empty">No suppliers yet. Add the first one above with his Torn ID, so the site can recognise the items he sends.</div>`}</div>
-    <p class="note">Rate changes apply to lots that sell out from now on. Lots already closed keep the rate they had.</p>`);
-
-  document.getElementById("addSup").onsubmit = async ev => {
+/* ---------------- Stock (display case + goals) ---------------- */
+function viewStock() {
+  if (state.holdings === null || state.goals === null) return shell("", needSql("the Stock page"));
+  const disp = state.holdings.filter(h => h.place === "display");
+  const accts = [...new Set(disp.map(h => h.account_id))];
+  const goals = state.goals.filter(g => g.kind === "stock");
+  const names = Object.values(itemsCache()).map(i => i.name).sort();
+  shell("What's on display, and the stock you want to have ready.", `
+    <section class="card">
+      <div class="head"><h3>Goals</h3></div>
+      ${goals.length ? `<div class="goals">${goals.map(g => { const p = goalProgress(g), v = itemValue(p.id);
+        const days = g.due ? Math.ceil((new Date(g.due) - Date.now()) / 86400000) : null;
+        return `<div class="goal ${p.left === 0 ? "done" : days != null && days < 0 ? "late" : ""}">
+          ${thumb(p.id, "", "lg")}
+          <div class="gbody"><div class="gtop"><b>${esc(g.item_name)}</b><span class="num">${p.have} / ${g.target}</span></div>
+            <div class="bar"><i style="width:${p.pct}%"></i></div>
+            <span class="meta">${p.left === 0 ? "Goal reached 🎉" : `${p.left} to go`}${g.due ? ` · ${days < 0 ? "was due" : "by"} ${new Date(g.due).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}${days >= 0 ? ` (${days} d)` : ""}` : ""}${p.inv ? ` · ${p.inv} more in inventories` : ""}${p.left && v ? ` · ~${short(p.left * v)} to finish` : ""}${g.note ? ` · ${esc(g.note)}` : ""}</span></div>
+          <button class="ghost xs" type="button" data-delgoal="${g.id}" aria-label="Delete goal">✕</button></div>`; }).join("")}</div>`
+        : `<p class="muted">No goals yet. Add one below.</p>`}
+      <form id="goalForm" class="formgrid" autocomplete="off">
+        <label class="grow">Item<input id="gItem" list="itemNames" required placeholder="Xanax"></label>
+        <label>Target<input id="gTarget" type="number" min="1" required placeholder="20"></label>
+        <label>By (optional)<input id="gDue" type="date"></label>
+        <label class="grow">Note<input id="gNote" maxlength="120" placeholder="for the shop opening"></label>
+        <button class="primary" type="submit">Add goal</button><span class="status" id="gStatus"></span>
+        <datalist id="itemNames">${names.map(n => `<option value="${esc(n)}">`).join("")}</datalist>
+      </form>
+      <p class="note">Progress counts what's in the display case. Units in your inventories are shown as a hint.</p>
+    </section>
+    ${accts.length ? accts.map(a => { const list = disp.filter(h => h.account_id === a).sort((x, y) => (x.item_type || "").localeCompare(y.item_type || "") || x.item_name.localeCompare(y.item_name));
+      return `<section class="card"><div class="head"><h3>${esc(acctName(a))}'s display</h3><span class="meta">${num(list.reduce((s, h) => s + h.qty, 0))} items · ${list.length} kinds</span></div>
+      <div class="tiles">${list.map(h => `<div class="tile">${thumb(h.item_id, "", "lg")}<b>${esc(h.item_name)}</b><span class="qty">× ${num(h.qty)}</span></div>`).join("")}</div></section>`; }).join("")
+      : `<section class="card"><p class="muted">No display case data yet. Sync with the <b>display</b> permission on your key.</p></section>`}`);
+  document.getElementById("goalForm").onsubmit = async ev => {
     ev.preventDefault();
-    const st = document.getElementById("supStatus");
-    const row = { name: document.getElementById("supName").value.trim(), torn_id: +document.getElementById("supId").value, rate: +document.getElementById("supRate").value };
-    if (isTeam(row.torn_id)) { st.textContent = "That's a Collector's Fix account, not a supplier."; st.className = "status err"; return; }
-    const { error } = await sb.from("suppliers").insert(row);
-    if (error) { st.textContent = error.message.includes("duplicate") ? "That Torn ID is already a supplier." : error.message; st.className = "status err"; return; }
+    const st = document.getElementById("gStatus"), name = document.getElementById("gItem").value.trim();
+    const id = itemIdByName(name);
+    const row = { kind: "stock", item_id: id, item_name: id ? itemsCache()[id].name : name, target: +document.getElementById("gTarget").value,
+      due: document.getElementById("gDue").value || null, note: document.getElementById("gNote").value.trim() || null, created_by: session.user.email };
+    const { error } = await sb.from("goals").insert(row);
+    if (error) { st.textContent = error.message; st.className = "status err"; return; }
     await loadAll(); render();
   };
-  for (const s of state.suppliers) {
-    const calc = () => {
-      const q = +document.getElementById("cq" + s.id).value || 0, p = +document.getElementById("cp" + s.id).value || 0;
-      const gross = q * p, his = gross * (1 - s.rate / 100);
-      document.getElementById("co" + s.id).innerHTML = `Sold for <b>${money(gross)}</b> → ${esc(s.name)} gets <b>${money(his)}</b> · Collector's Fix keeps <b>${money(gross - his)}</b>`;
-    };
-    ["cq", "cp"].forEach(p => document.getElementById(p + s.id).oninput = calc); calc();
-  }
-  $app.querySelectorAll("[data-save]").forEach(b => b.onclick = async () => {
-    const id = +b.dataset.save; await sb.from("suppliers").update({ rate: +document.getElementById("rate" + id).value }).eq("id", id); await loadAll(); render();
+  $app.querySelectorAll("[data-delgoal]").forEach(b => b.onclick = async () => {
+    if (b.dataset.confirm !== "1") { b.dataset.confirm = "1"; b.textContent = "Delete?"; b.classList.add("danger"); return; }
+    await sb.from("goals").delete().eq("id", +b.dataset.delgoal); await loadAll(); render();
   });
-  $app.querySelectorAll("[data-toggle]").forEach(b => b.onclick = async () => {
-    const s = state.suppliers.find(x => x.id === +b.dataset.toggle); await sb.from("suppliers").update({ active: !s.active }).eq("id", s.id); await loadAll(); render();
+}
+
+/* ---------------- Inventory ---------------- */
+let invTab = null, invSearch = "";
+function viewInventory() {
+  if (state.holdings === null) return shell("", needSql("the Inventory page"));
+  const ps = [...state.profiles].sort((a, b) => String(a.torn_name).localeCompare(String(b.torn_name)));
+  if (!invTab || !ps.some(p => +p.torn_id === invTab)) invTab = +(meProfile()?.torn_id || ps[0]?.torn_id || 0);
+  const all = state.holdings.filter(h => h.place === "inv" && +h.account_id === invTab);
+  const q = invSearch.toLowerCase();
+  const list = all.filter(h => !q || String(h.item_name).toLowerCase().includes(q) || String(h.item_type).toLowerCase().includes(q));
+  const groups = new Map(); for (const h of list) { const k = h.item_type || "Other"; (groups.get(k) || groups.set(k, []).get(k)).push(h); }
+  const updated = all.length ? Math.max(...all.map(h => new Date(h.updated_at).getTime())) : 0;
+  shell("Each account's inventory, readable from anywhere. Worn gear is left out.", `
+    <div class="toolbar">
+      <div class="seg tabs" role="tablist">${ps.map(p => `<button type="button" role="tab" data-inv="${p.torn_id}" aria-selected="${+p.torn_id === invTab}" aria-pressed="${+p.torn_id === invTab}">${esc(p.torn_name)}</button>`).join("")}</div>
+      <input id="invQ" type="search" placeholder="Search items" value="${esc(invSearch)}" aria-label="Search items">
+      <span class="meta">${updated ? `updated ${ago(updated / 1000)}` : "not read yet"} · refreshes every 10 min</span>
+    </div>
+    ${groups.size ? [...groups].sort((a, b) => a[0].localeCompare(b[0])).map(([type, items]) => `<section class="card">
+      <div class="head"><h3>${esc(type)}</h3><span class="meta">${num(items.reduce((a, h) => a + h.qty, 0))}</span></div>
+      <div class="tiles">${items.sort((a, b) => a.item_name.localeCompare(b.item_name)).map(h => `<div class="tile">${thumb(h.item_id, "", "lg")}<b>${esc(h.item_name)}</b><span class="qty">× ${num(h.qty)}</span></div>`).join("")}</div></section>`).join("")
+      : `<section class="card"><p class="muted">${all.length ? "No items match that search." : `Nothing here yet. ${+meProfile()?.torn_id === invTab ? "Sync (tap the Live button) to read your inventory." : "It fills in after this account syncs."}`}</p></section>`}`);
+  $app.querySelectorAll("[data-inv]").forEach(b => b.onclick = () => { invTab = +b.dataset.inv; render(); });
+  const qi = document.getElementById("invQ");
+  qi.oninput = () => { invSearch = qi.value; clearTimeout(qi._t); qi._t = setTimeout(() => { const pos = qi.selectionStart; render(); const n = document.getElementById("invQ"); n.focus(); n.setSelectionRange(pos, pos); }, 200); };
+}
+
+/* ---------------- Flights ---------------- */
+function viewFlights() {
+  const ps = state.profiles;
+  const plans = (state.flights || []).filter(f => new Date(f.depart_at) > Date.now() - 12 * 3600000);
+  const now = new Date();
+  shell("Where everyone is, and the trips you've planned. Times use your clock; flights assume the airstrip.", `
+    <div class="grid2c">${ps.map(p => { const t = travelState(p);
+      const pct = t.kind === "flying" ? Math.min(100, (nowTs() - t.t.departed) / Math.max(1, t.t.arrival - t.t.departed) * 100) : 0;
+      return `<section class="card flight ${t.kind}">
+        <div class="head"><div class="acc-h"><span class="av big">${esc((p.torn_name || "?")[0])}</span><div><b>${esc(p.torn_name)}</b><span class="meta">${esc(t.sub || "")}</span></div></div><span class="pill ${t.kind}">${t.kind === "flying" ? "In the air" : t.kind === "abroad" ? "Abroad" : t.kind === "home" ? "Home" : "—"}</span></div>
+        <div class="fbig">${esc(t.label)}</div>
+        ${t.kind === "flying" ? `<div class="route"><span>${esc(t.t.destination === "Torn" ? "Abroad" : "Torn")}</span><div class="track"><i style="width:${pct}%"></i><em style="left:${pct}%">✈</em></div><span>${esc(t.t.destination)}</span></div>
+          <p class="meta"><span data-count="${t.t.arrival}">${dur(t.left)}</span> left · lands ${localClock(new Date(t.t.arrival * 1000))}</p>` : ""}
+        <p class="meta">read ${p.travel?.read ? ago(p.travel.read) : "never"}</p>
+      </section>`; }).join("") || `<section class="card"><p class="muted">Sync to see travel.</p></section>`}</div>
+
+    <section class="card">
+      <div class="head"><h3>Planned trips</h3></div>
+      ${state.flights === null ? `<p class="status err">Run the Atlas SQL in Supabase to plan trips.</p>` : plans.length ? `<div class="plans">${plans.map(f => { const dep = new Date(f.depart_at), m = routeMin(f.destination);
+        const land = new Date(dep.getTime() + m * 60000), back = new Date(dep.getTime() + 2 * m * 60000);
+        return `<div class="plan ${dep < now ? "past" : ""}"><div class="when"><b>${dep.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })}</b><span>${localClock(dep)}</span></div>
+          <div><b>${esc(f.who)} → ${esc(f.destination)}</b><span class="meta">${m ? `lands ${localClock(land)} · back ${localClock(back)}` : ""}${f.note ? ` · ${esc(f.note)}` : ""}</span></div>
+          <button class="ghost xs" type="button" data-delplan="${f.id}" aria-label="Delete trip">✕</button></div>`; }).join("")}</div>` : `<p class="muted">No trips planned.</p>`}
+      ${state.flights === null ? "" : `<form id="planForm" class="formgrid">
+        <label>Who<select id="pWho">${[...ps.map(p => p.torn_name), "Both"].map(n => `<option>${esc(n)}</option>`).join("")}</select></label>
+        <label>To<select id="pDest">${ROUTES.map(([n, m]) => `<option value="${n}">${n} · ${dur(m * 60)}</option>`).join("")}</select></label>
+        <label>Leaves<input id="pDep" type="datetime-local" required value="${toLocalInput(new Date(Date.now() + 3600000))}"></label>
+        <label class="grow">Note<input id="pNote" maxlength="120" placeholder="18 Tribulus for the museum"></label>
+        <button class="primary" type="submit">Add trip</button><span class="status" id="pStatus"></span></form>`}
+    </section>
+
+    <section class="card"><div class="head"><h3>Flight times · airstrip</h3><span class="meta">if you leave now</span></div>
+      <div class="tablewrap"><table><thead><tr><th>Destination</th><th>One way</th><th>Lands</th><th>Back home</th></tr></thead><tbody>
+      ${ROUTES.map(([n, m]) => `<tr><td>${n}</td><td class="num">${dur(m * 60)}</td><td class="num">${localClock(new Date(Date.now() + m * 60000))}</td><td class="num">${localClock(new Date(Date.now() + 2 * m * 60000))}</td></tr>`).join("")}
+      </tbody></table></div></section>`);
+  const pf = document.getElementById("planForm");
+  if (pf) pf.onsubmit = async ev => {
+    ev.preventDefault();
+    const st = document.getElementById("pStatus");
+    const { error } = await sb.from("flight_plans").insert({ who: document.getElementById("pWho").value, destination: document.getElementById("pDest").value,
+      depart_at: new Date(document.getElementById("pDep").value).toISOString(), note: document.getElementById("pNote").value.trim() || null, created_by: session.user.email });
+    if (error) { st.textContent = error.message; st.className = "status err"; return; }
+    await loadAll(); render();
+  };
+  $app.querySelectorAll("[data-delplan]").forEach(b => b.onclick = async () => { await sb.from("flight_plans").delete().eq("id", +b.dataset.delplan); await loadAll(); render(); });
+}
+
+/* ---------------- Museum ---------------- */
+function viewMuseum() {
+  if (state.holdings === null || state.goals === null) return shell("", needSql("the Museum page"));
+  const goals = new Map(state.goals.filter(g => g.kind === "museum").map(g => [g.item_name, g]));
+  let totalPts = 0;
+  const sets = MUSEUM.map(set => {
+    const items = set.items.map(([name, need, where]) => { const have = ownedByName(name); return { name, need, where, have, id: itemIdByName(name), sets: Math.floor(have / need) }; });
+    const complete = Math.min(...items.map(i => i.sets));
+    totalPts += complete * set.points;
+    return { ...set, items, complete, goal: goals.get(set.key) };
+  });
+  shell("What you're saving for museum sets. Counts both inventories and display cases.", `
+    <div class="grid3">
+      <div class="card stat"><div class="label">Complete sets now</div><span class="num">${sets.reduce((a, s) => a + s.complete, 0)}</span></div>
+      <div class="card stat"><div class="label">Points ready</div><span class="num in">${num(totalPts)}</span><small>from complete sets</small></div>
+      <div class="card stat"><div class="label">Closest set</div><span class="num">${(() => { const c = sets.filter(s => s.complete === 0).map(s => [s.name, s.items.filter(i => i.have < i.need).length]).sort((a, b) => a[1] - b[1])[0]; return c ? esc(c[0].replace(" Set", "")) : "—"; })()}</span><small>${(() => { const c = sets.filter(s => s.complete === 0).map(s => s.items.filter(i => i.have < i.need).length).sort((a, b) => a - b)[0]; return c != null ? `${c} item${c === 1 ? "" : "s"} missing` : "every set has at least one"; })()}</small></div>
+    </div>
+    ${sets.map(s => { const target = s.goal?.target || 0, pct = target ? Math.min(100, s.complete / target * 100) : 0;
+      const nextMissing = s.items.filter(i => i.have < (s.complete + 1) * i.need);
+      return `<section class="card mset" data-set="${s.key}">
+        <div class="head"><div><h3>${esc(s.name)}</h3><span class="meta">${num(s.points)} points per set · ${s.complete} complete${s.complete ? ` = ${num(s.complete * s.points)} pts` : ""}</span></div>
+          <form class="goalinline" data-goalset="${s.key}"><label>Goal<input type="number" min="1" value="${target || ""}" placeholder="sets" aria-label="Goal: number of sets"></label><button class="ghost xs" type="submit">Save</button></form></div>
+        ${target ? `<div class="bar"><i style="width:${pct}%"></i></div><p class="meta">${s.complete} / ${target} sets${s.complete >= target ? " · goal reached 🎉" : ""}</p>` : ""}
+        <div class="checklist">${s.items.map(i => { const ok = i.have >= (s.complete + 1) * i.need;
+          return `<div class="ck ${i.have >= i.need ? "have" : "miss"}">${thumb(i.id)}<div><b>${esc(i.name.replace("Companion Script : ", "Script · "))}</b><span class="meta">${i.where ? esc(i.where) : `needs ${i.need}`}</span></div><span class="cnt ${ok ? "ok" : ""}">${num(i.have)}${i.need > 1 ? `/${i.need}` : ""}</span></div>`; }).join("")}</div>
+        <p class="meta">${nextMissing.length ? `For set #${s.complete + 1}: ${nextMissing.map(i => esc(i.name.replace("Companion Script : ", ""))).join(", ")}` : "Everything for the next set is here"}</p>
+      </section>`; }).join("")}
+    <section class="card"><h3>Single artifacts</h3>
+      <div class="checklist">${ARTIFACTS.map(([name, pts, how]) => { const have = ownedByName(name);
+        return `<div class="ck ${have ? "have" : "miss"}">${thumb(itemIdByName(name))}<div><b>${esc(name)}</b><span class="meta">${num(pts)} pts · ${esc(how)}</span></div><span class="cnt ${have ? "ok" : ""}">${num(have)}</span></div>`; }).join("")}</div>
+      <p class="note">Education-unlocked artifacts only start to appear after the matching History course is finished.</p>
+    </section>`);
+  $app.querySelectorAll("[data-goalset]").forEach(f => f.onsubmit = async ev => {
+    ev.preventDefault();
+    const key = f.dataset.goalset, v = Math.round(+f.querySelector("input").value || 0);
+    await sb.from("goals").delete().eq("kind", "museum").eq("item_name", key);
+    if (v > 0) await sb.from("goals").insert({ kind: "museum", item_name: key, target: v, created_by: session.user.email });
+    await loadAll(); render();
   });
 }
 
 /* ---------------- Rent ---------------- */
 function viewRent() {
-  const lastRent = [...(state.rentLog || [])].sort((a, b) => new Date(b.paid_at) - new Date(a.paid_at))[0] || null;
-  const rent = state.settings.rent || { amount: 12000000, every_days: 3, next_due: null };
-  const wallets = state.profiles.reduce((a, p) => a + Number(p.money || 0), 0);
-  const stockVal = state.profiles.reduce((a, p) => a + Number(p.stocks_value || 0), 0);
-  const cash = wallets + stockVal;
-  const owed = state.shares.filter(s => s.status === "pending").reduce((a, s) => a + Number(s.payout), 0);
-  const free = cash - owed;
-  const enough = free >= rent.amount;
-  const pctRaw = Math.max(0, free / rent.amount * 100);
-  const pct = Math.min(100, pctRaw);
-  const pctLabel = pctRaw >= 10 ? Math.floor(pctRaw) : pctRaw.toFixed(1);
-  const due = rent.next_due ? new Date(rent.next_due) : null;
-  const hoursLeft = due ? (due - Date.now()) / 3600000 : null;
+  const r = rentInfo(), rent = r.rent, w = wealth();
+  const log = [...(state.rentLog || [])].sort((a, b) => new Date(b.paid_at) - new Date(a.paid_at));
+  const lastRent = log[0] || null;
+  const left = r.due ? (r.due - Date.now()) / 1000 : null;
   const weekAgo = nowTs() - 7 * 86400;
-  const wk = state.events.filter(e => e.ts >= weekAgo);
-  const daily = (wk.filter(e => e.kind.endsWith("_sale")).reduce((a, e) => a + Number(e.net), 0) - wk.filter(e => e.kind === "mug").reduce((a, e) => a + Number(e.net), 0)) / 7;
-  const short = Math.max(0, rent.amount - free);
-  const daysToCover = short === 0 ? 0 : daily > 0 ? short / daily : Infinity;
-  const toLocalInput = d => { const p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
-  shell(`
-    <div class="panel pad card">
-      <div class="card-head"><h2>Next rent · ${money(rent.amount)}</h2><span class="badge ${enough ? "good" : "bad"}">${enough ? "Covered" : "Not covered yet"}</span></div>
-      <div class="progress">
-        <div class="bar big-bar ${enough ? "full" : "warn"}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}"><i style="width:${pct}%;min-width:${free > 0 ? "6px" : "0"}"></i></div>
-        <div class="sub">${pctLabel}% of the rent · ${money(Math.min(free, rent.amount))} / ${money(rent.amount)}${enough ? "" : ` · ${money(short)} to go`}</div>
+  const wk = statementRows().filter(x => x.ts >= weekAgo && !x.internal);
+  const daily = (wk.filter(x => x.dir === "in").reduce((a, x) => a + x.amount, 0) - wk.filter(x => x.dir === "out").reduce((a, x) => a + x.amount, 0)) / 7;
+  const gap = Math.max(0, rent.amount - r.free);
+  shell(`${money(rent.amount)} every ${rent.every_days} day${rent.every_days === 1 ? "" : "s"}`, `
+    <section class="card renthero">
+      ${ring(r.pct, r.pct >= 100 ? "100%" : Math.floor(r.pct) + "%", r.enough ? "var(--in)" : "var(--accent)")}
+      <div class="rh">
+        <span class="pill ${r.enough ? "home" : "flying"}">${r.enough ? "Covered" : "Not covered yet"}</span>
+        <div class="big2 num">${r.due ? (left > 0 ? dur(left) : "Overdue") : "—"}</div>
+        <p class="meta">${r.due ? `due ${r.due.toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}` : "Set the next due date below"}</p>
+        <p class="meta">${gap === 0 ? `You have it, with ${short(r.free - rent.amount)} to spare.` : daily > 0 ? `${short(gap)} to go · about ${Math.max(1, Math.ceil(gap / daily))} day(s) at the last 7 days' pace` : `${short(gap)} to go`}</p>
       </div>
-      <div class="rentbig">
-        <div><span class="sub">CASH + STOCKS</span><div class="big">${money(cash)}</div>
-          <div class="sub">${state.profiles.map(p => `${esc(p.torn_name || p.email)}: ${money(p.money)} wallet + ${money(p.stocks_value || 0)} stocks`).join("<br>") || "Sync to read wallets"}</div></div>
-        <div><span class="sub">OWED TO SUPPLIERS</span><div class="big ${owed ? "neg" : ""}">${owed ? "−" + money(owed) : money(0)}</div></div>
-        <div><span class="sub">FREE FOR RENT</span><div class="big ${enough ? "pos" : "neg"}">${money(free)}</div><div class="sub">${enough ? `${money(free - rent.amount)} left after paying` : `${money(short)} short`}</div></div>
-        <div><span class="sub">DUE</span><div class="big">${due ? (hoursLeft > 0 ? `${Math.floor(hoursLeft / 24)}d ${Math.floor(hoursLeft % 24)}h` : "Overdue") : "—"}</div>
-          <div class="sub">${due ? due.toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" }) : "Set the next due date below"}</div></div>
-      </div>
-      <p class="note">${short === 0 ? "You already have the rent free and clear." : daily > 0 ? `At the last 7 days' pace (${money(daily)}/day net sales) you cover the gap in about ${daysToCover < 1 ? "less than a day" : Math.ceil(daysToCover) + " day" + (Math.ceil(daysToCover) === 1 ? "" : "s")}.` : "No sales in the last 7 days to project from."}
-        Cash is the wallet plus stock market holdings of every synced account, minus supplier payouts that are still pending. It updates on every sync.</p>
-      <div class="row"><button class="ok" id="paidRent" type="button" ${due ? "" : "disabled"}>Rent paid · move to next due date</button>
+      <div class="rbtns">
+        <button class="primary" id="paidRent" type="button" ${r.due ? "" : "disabled"}>Mark rent paid</button>
         ${lastRent ? `<button class="ghost" id="undoRent" type="button">Undo last payment</button>` : ""}
-        <span class="status" id="rentStatus"></span></div>
-      ${lastRent ? `<p class="note">Last marked paid: ${new Date(lastRent.paid_at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })} by ${esc(lastRent.paid_by || "")}${(state.rentLog || []).length > 1 ? ` · ${state.rentLog.length} payments recorded` : ""}</p>` : ""}
+        <span class="status" id="rentStatus"></span>
+      </div>
+    </section>
+    <div class="grid3">
+      <div class="card stat"><div class="label">Wallets + stocks</div><span class="num">${money(w.total)}</span><small>${short(w.wallets)} wallets · ${short(w.stocks)} stocks</small></div>
+      <div class="card stat"><div class="label">Free for rent</div><span class="num ${r.enough ? "in" : "out"}">${money(r.free)}</span>${r.owed ? `<small>after ${short(r.owed)} owed to suppliers</small>` : ""}</div>
+      <div class="card stat"><div class="label">Last paid</div><span class="num">${lastRent ? new Date(lastRent.paid_at).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "—"}</span><small>${lastRent ? esc(byEmail(lastRent.paid_by)) : "no payments yet"}</small></div>
     </div>
-    <form class="panel pad row" id="rentForm">
-      <label for="rAmt">Rent amount<input id="rAmt" type="number" min="0" step="100000" value="${rent.amount}"></label>
-      <label for="rEvery">Every (days)<input id="rEvery" type="number" min="1" value="${rent.every_days}" style="width:90px"></label>
-      <label for="rDue">Next due (your clock)<input id="rDue" type="datetime-local" value="${due ? toLocalInput(due) : ""}"></label>
-      <button class="go" type="submit">Save</button>
-    </form>`);
+    <div class="two">
+      <form class="card formgrid" id="rentForm"><h3 class="full">Rent settings</h3>
+        <label>Amount<input id="rAmt" type="number" min="0" step="100000" value="${rent.amount}"></label>
+        <label>Every (days)<input id="rEvery" type="number" min="1" value="${rent.every_days}"></label>
+        <label class="grow">Next due (your clock)<input id="rDue" type="datetime-local" value="${r.due ? toLocalInput(r.due) : ""}"></label>
+        <button class="primary" type="submit">Save</button></form>
+      <section class="card"><h3>History</h3>
+        <div class="slist">${log.length ? log.slice(0, 12).map(x => `<div class="sline out">${thumb(null, "out")}<div class="swhat"><b>Rent</b><span class="meta">${new Date(x.paid_at).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} · ${esc(byEmail(x.paid_by))}</span></div><span class="samt">−${money(x.amount)}</span></div>`).join("") : `<p class="muted">No payments marked yet.</p>`}</div>
+      </section>
+    </div>`);
   document.getElementById("rentForm").onsubmit = async ev => {
     ev.preventDefault();
     const v = document.getElementById("rDue").value;
@@ -1067,81 +1193,79 @@ function viewRent() {
     if (undo.dataset.confirm !== "1") { undo.dataset.confirm = "1"; undo.textContent = "Click again to undo"; undo.classList.add("danger"); return; }
     undo.disabled = true;
     await sb.from("rent_log").delete().eq("id", lastRent.id);
-    if (due) await saveSetting("rent", { ...rent, next_due: new Date(due.getTime() - rent.every_days * 86400000).toISOString() });
+    if (r.due) await saveSetting("rent", { ...rent, next_due: new Date(r.due.getTime() - rent.every_days * 86400000).toISOString() });
     await loadAll(); render();
-    const st = document.getElementById("rentStatus"); st.textContent = "Last payment undone, due date moved back."; st.className = "status okc";
   };
   document.getElementById("paidRent").onclick = async ev => {
     const btn = ev.currentTarget;
     if (btn.dataset.confirm !== "1") { btn.dataset.confirm = "1"; btn.textContent = "Confirm: rent paid"; return; }
     btn.disabled = true;
     await sb.from("rent_log").insert({ amount: rent.amount, paid_by: session.user.email });
-    const next = new Date(due.getTime() + rent.every_days * 86400000);
-    await saveSetting("rent", { ...rent, next_due: next.toISOString() });
+    await saveSetting("rent", { ...rent, next_due: new Date(r.due.getTime() + rent.every_days * 86400000).toISOString() });
     await loadAll(); render();
-    const st = document.getElementById("rentStatus"); st.textContent = "Rent marked as paid."; st.className = "status okc";
   };
 }
 
 /* ---------------- Settings ---------------- */
 function viewSettings() {
   const ts = Number(state.settings.tracking_start) || 0;
-  const toLocalInput = d => { const p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
-  shell(`
-    <div class="grid2">
-      <form class="panel card" id="keyForm">
-        <h2>Your Torn API key</h2>
-        <p class="note">Use a <b>Custom</b> key with: basic, log, money, inventory, bazaar, itemmarket, stocks (User) and items, logtypes, stocks (Torn). It stays in this browser only and is sent only to api.torn.com.</p>
-        <label for="tkey">Key<input id="tkey" type="password" autocomplete="off" value="${esc(tornKey())}" placeholder="paste your key"></label>
-        <div class="row"><button class="go" type="submit">Save key</button><button class="ghost" id="forgetKey" type="button">Remove from this browser</button></div>
-        <span class="status" id="keyStatus"></span>
+  const pal = document.documentElement.dataset.palette;
+  shell("", `
+    <div class="two">
+      <form class="card formgrid" id="keyForm"><h3 class="full">Your Torn API key</h3>
+        <p class="note full">Use a <b>Custom</b> key. <b>User:</b> basic, log, money, inventory, bazaar, itemmarket, stocks, display, travel. <b>Torn:</b> items, logtypes, stocks. It stays in this browser and is only sent to api.torn.com.</p>
+        <label class="grow">Key<input id="tkey" type="password" autocomplete="off" value="${esc(tornKey())}" placeholder="paste your key"></label>
+        <button class="primary" type="submit">Save key</button><button class="ghost" id="forgetKey" type="button">Remove</button>
+        <div class="full row"><button class="ghost" id="syncNow" type="button" ${tornKey() ? "" : "disabled"}>Sync now (with inventory)</button><span class="status" id="syncStatus">${lastSyncNote ? esc(lastSyncNote.msg) : ""}</span></div>
+        ${lastSyncNote?.warnings?.length ? `<ul class="warnlist full">${lastSyncNote.warnings.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
       </form>
-      <form class="panel card" id="trackForm">
-        <h2>Tracking start</h2>
-        <p class="note">Logs before this moment are ignored. Set it to when you started using the site, so old sales don't land in lots.</p>
-        <label for="tstart">Start (your clock)<input id="tstart" type="datetime-local" value="${ts ? toLocalInput(new Date(ts * 1000)) : ""}"></label>
-        <div class="row"><button class="go" type="submit">Save</button><span class="sub">${ts ? "" : "Not set: the first sync reads the last 3 days."}</span></div>
-      </form>
-      <div class="panel card">
-        <h2>Synced accounts</h2>
-        ${state.profiles.length ? state.profiles.map(p => `<div class="sub"><b style="color:var(--fg)">${esc(p.torn_name || "?")}</b> [${p.torn_id || "?"}] · ${esc(p.email || "")} · last sync ${p.synced_ts ? new Date(p.synced_ts * 1000).toLocaleString("en-GB") : "never"}</div>`).join("") : `<p class="note">Nobody has synced yet.</p>`}
-        <p class="note">Lots only close after every account here has synced, so each person should press Sync now regularly.</p>
-      </div>
-      <form class="panel card" id="pwForm">
-        <h2>Change password</h2>
-        <label for="pw1">New password<input id="pw1" type="password" minlength="8" autocomplete="new-password" required></label>
-        <label for="pw2">Repeat<input id="pw2" type="password" minlength="8" autocomplete="new-password" required></label>
-        <div class="row"><button class="go" type="submit">Update password</button><button class="ghost" id="logout" type="button">Sign out</button></div>
-        <span class="status" id="pwStatus"></span>
-      </form>
+      <section class="card"><h3>Look</h3>
+        <div class="palettes">${Object.entries(PALETTES).map(([k, v]) => `<button type="button" data-pal="${k}" aria-pressed="${pal === k}"><span class="sw sw-${k}"></span>${v}</button>`).join("")}</div>
+        <p class="note">Saved on this device only, so each of you can pick your own.</p>
+        <label>Day starts at<select id="tz"><option value="tct">Midnight TCT (Torn time)</option><option value="local" ${LS.get("cf_tz") === "local" ? "selected" : ""}>Midnight on my clock</option></select></label>
+      </section>
+      <section class="card"><h3>Accounts</h3>
+        ${state.profiles.map(p => `<div class="acc-h line"><span class="av big">${esc((p.torn_name || "?")[0])}</span><div><b>${esc(p.torn_name || "?")} [${p.torn_id || "?"}]</b><span class="meta">${esc(p.email || "")} · synced ${p.synced_ts ? ago(+p.synced_ts) : "never"}</span></div></div>`).join("") || `<p class="muted">Nobody has synced yet.</p>`}
+        <p class="note">With Atlas open, each browser syncs its own account every 2 minutes and picks up the other account's syncs on its own.</p>
+      </section>
+      <form class="card formgrid" id="trackForm"><h3 class="full">Tracking start</h3>
+        <p class="note full">Logs before this moment are ignored.</p>
+        <label class="grow">Start (your clock)<input id="tstart" type="datetime-local" value="${ts ? toLocalInput(new Date(ts * 1000)) : ""}"></label>
+        <button class="primary" type="submit">Save</button></form>
+      <form class="card formgrid" id="pwForm"><h3 class="full">Password</h3>
+        <label>New password<input id="pw1" type="password" minlength="8" autocomplete="new-password" required></label>
+        <label>Repeat<input id="pw2" type="password" minlength="8" autocomplete="new-password" required></label>
+        <button class="primary" type="submit">Update</button><button class="ghost" id="logout" type="button">Sign out</button>
+        <span class="status full" id="pwStatus"></span></form>
     </div>`);
-  document.getElementById("keyForm").onsubmit = ev => { ev.preventDefault(); LS.set("cf_torn_key", document.getElementById("tkey").value.trim()); render(); };
+  document.getElementById("keyForm").onsubmit = ev => { ev.preventDefault(); LS.set("cf_torn_key", document.getElementById("tkey").value.trim()); _byName = null; render(); runSync(true); };
   document.getElementById("forgetKey").onclick = () => { LS.del("cf_torn_key"); render(); };
-  document.getElementById("trackForm").onsubmit = async ev => {
-    ev.preventDefault(); const v = document.getElementById("tstart").value;
-    await saveSetting("tracking_start", v ? Math.floor(new Date(v).getTime() / 1000) : null); render();
-  };
+  document.getElementById("syncNow").onclick = () => runSync(true);
+  $app.querySelectorAll("[data-pal]").forEach(b => b.onclick = () => { applyPalette(b.dataset.pal); render(); });
+  document.getElementById("tz").onchange = e => { LS.set("cf_tz", e.target.value); render(); };
+  document.getElementById("trackForm").onsubmit = async ev => { ev.preventDefault(); const v = document.getElementById("tstart").value; await saveSetting("tracking_start", v ? Math.floor(new Date(v).getTime() / 1000) : null); render(); };
   document.getElementById("pwForm").onsubmit = async ev => {
     ev.preventDefault();
     const st = document.getElementById("pwStatus"), a = document.getElementById("pw1").value, b = document.getElementById("pw2").value;
-    if (a !== b) { st.textContent = "The two passwords don't match."; st.className = "status err"; return; }
+    if (a !== b) { st.textContent = "The two passwords don't match."; st.className = "status err full"; return; }
     const { error } = await sb.auth.updateUser({ password: a });
-    st.textContent = error ? error.message : "Password updated."; st.className = "status " + (error ? "err" : "okc");
+    st.textContent = error ? error.message : "Password updated."; st.className = "status full " + (error ? "err" : "okc");
   };
   document.getElementById("logout").onclick = () => sb.auth.signOut();
 }
 
 /* ---------------- Auth ---------------- */
+function authCard(inner) {
+  $app.innerHTML = `<div class="authwrap"><div class="card auth">
+    <div class="brand big">${ROSE}<div><h1>Atlas</h1><p>Bella &amp; Riven Ventures</p></div></div>${inner}</div></div>`;
+}
 function viewLogin(msg = "") {
-  $app.innerHTML = `
-    <form class="panel login" id="loginForm">
-      <h1><small>Collector's Fix</small>Ledger</h1>
-      <label for="em">Email<input id="em" type="email" autocomplete="username" required></label>
-      <label for="pw">Password<input id="pw" type="password" autocomplete="current-password" required></label>
-      <button class="go" type="submit">Sign in</button>
+  authCard(`<form id="loginForm" class="authform">
+      <label>Email<input id="em" type="email" autocomplete="username" required></label>
+      <label>Password<input id="pw" type="password" autocomplete="current-password" required></label>
+      <button class="primary" type="submit">Sign in</button>
       <button class="ghost" id="forgot" type="button">Forgot password</button>
-      <span class="status" id="loginStatus">${esc(msg)}</span>
-    </form>`;
+      <span class="status" id="loginStatus">${esc(msg)}</span></form>`);
   const st = document.getElementById("loginStatus");
   document.getElementById("loginForm").onsubmit = async ev => {
     ev.preventDefault(); st.textContent = "Signing in…"; st.className = "status";
@@ -1155,15 +1279,11 @@ function viewLogin(msg = "") {
     st.textContent = error ? error.message : "Check your inbox for a reset link."; st.className = "status " + (error ? "err" : "okc");
   };
 }
-
 function viewNewPassword() {
-  $app.innerHTML = `
-    <form class="panel login" id="npForm">
-      <h1><small>Collector's Fix</small>New password</h1>
-      <label for="np">New password<input id="np" type="password" minlength="8" autocomplete="new-password" required></label>
-      <button class="go" type="submit">Save password</button>
-      <span class="status" id="npStatus"></span>
-    </form>`;
+  authCard(`<form id="npForm" class="authform">
+      <label>New password<input id="np" type="password" minlength="8" autocomplete="new-password" required></label>
+      <button class="primary" type="submit">Save password</button>
+      <span class="status" id="npStatus"></span></form>`);
   document.getElementById("npForm").onsubmit = async ev => {
     ev.preventDefault();
     const { error } = await sb.auth.updateUser({ password: document.getElementById("np").value });
@@ -1179,8 +1299,8 @@ async function start() {
   recovering = false;
   startedFor = session?.user?.id || null;
   if (!session) return viewLogin();
-  try { await loadAll(); if (await settleDuplicates()) await loadAll(); render(); startLive(); }
-  catch (e) { $app.innerHTML = `<div class="panel login"><h2>Can't load data</h2><p class="status err">${esc(e.message)}</p></div>`; }
+  try { await loadAll(); if (state.suppliers.length && await settleDuplicates()) await loadAll(); render(); startLive(); }
+  catch (e) { authCard(`<p class="status err">${esc(e.message)}</p>`); }
 }
 
 // Supabase advises not to call its API inside this callback directly, so defer with setTimeout.

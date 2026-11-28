@@ -187,3 +187,49 @@ alter table public.events drop constraint if exists events_kind_check;
 alter table public.events add constraint events_kind_check check (kind in
   ('bazaar_sale','im_sale','receive','mug','im_buy','bazaar_buy','abroad_buy','shop_buy','money_send','money_receive','cash_in','cash_out'));
 notify pgrst, 'reload schema';
+
+-- Added later: Atlas (inventory and display case, stock and museum goals, flight plans, travel status)
+create table if not exists public.holdings (
+  account_id bigint not null,
+  place      text not null check (place in ('inv','display')),
+  item_id    int not null,
+  item_name  text,
+  item_type  text,
+  qty        int not null default 0,
+  updated_at timestamptz default now(),
+  primary key (account_id, place, item_id)
+);
+create table if not exists public.goals (
+  id         bigint generated always as identity primary key,
+  kind       text not null check (kind in ('stock','museum')),
+  item_id    int,
+  item_name  text not null,
+  target     int not null check (target > 0),
+  due        date,
+  note       text,
+  created_by text,
+  created_at timestamptz default now()
+);
+create table if not exists public.flight_plans (
+  id          bigint generated always as identity primary key,
+  who         text not null,
+  destination text not null,
+  depart_at   timestamptz not null,
+  note        text,
+  created_by  text,
+  created_at  timestamptz default now()
+);
+alter table public.profiles add column if not exists travel jsonb;
+do $$
+declare t text;
+begin
+  foreach t in array array['holdings','goals','flight_plans'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('drop policy if exists "team access" on public.%I', t);
+    execute format('create policy "team access" on public.%I for all to authenticated using (true) with check (true)', t);
+    execute format('revoke all on public.%I from anon', t);
+    execute format('grant select, insert, update, delete on public.%I to authenticated', t);
+  end loop;
+end $$;
+grant usage, select on all sequences in schema public to authenticated;
+notify pgrst, 'reload schema';
