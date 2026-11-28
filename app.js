@@ -326,7 +326,7 @@ async function sync(statusEl, opts = {}) {
     if (blocked) warnings.push("inventory: " + blocked);
     else if (!ok) warnings.push("inventory: Torn refused every category · " + (failed[0] || (cats.length ? "" : "item list is empty")));
     LS.set("atlas_inv_status_" + me, JSON.stringify({ ts: nowTs(), ok, count: inv.size, cats: cats.length, error: blocked || (!ok ? failed[0] || "no categories" : ""), refused: failed.slice(0, 3) }));
-    if (!blocked && ok) { hold.push(...inv.values()); placesDone.push("inv"); LS.set(invKey, String(nowTs())); }
+    if (!blocked && ok) { hold.push(...inv.values()); placesDone.push("inv"); if (inv.size) LS.set(invKey, String(nowTs())); }
   }
   if (placesDone.length) {
     const { error: dErr } = await sb.from("holdings").delete().eq("account_id", me).in("place", placesDone);
@@ -695,13 +695,16 @@ let loadedAt = 0, liveChannel = null, livePoll = null, autoTimer = null, tickTim
 function busyTyping() { const a = document.activeElement; return !!(a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.closest("main")); }
 function softRender() { if (busyTyping()) { pendingRender = true; liveFoot(); return; } pendingRender = false; render(); }
 document.addEventListener("focusout", () => setTimeout(() => { if (pendingRender && !busyTyping()) softRender(); }, 60));
+let fullQueued = false;
 async function runSync(full) {
   _byName = null;
+  if (syncing && full) { fullQueued = true; return; } // a click during an auto-sync runs a full one right after
   if (syncing || !tornKey() || !session) return;
   syncing = true; liveFoot();
   try { lastSyncNote = await sync(null, { inventory: !!full }); }
   catch (e) { lastSyncNote = { msg: e.message, warnings: [e.message], failed: true }; }
   syncing = false; softRender();
+  if (fullQueued) { fullQueued = false; runSync(true); }
 }
 function liveFoot() {
   const el = document.getElementById("liveFoot"); if (!el) return;
@@ -1328,5 +1331,5 @@ sb.auth.onAuthStateChange((event, s) => {
   const uid = s?.user?.id || null;
   if (event === "SIGNED_OUT" || event === "INITIAL_SESSION" || (event === "SIGNED_IN" && uid !== startedFor)) setTimeout(start, 0);
 });
-window.addEventListener("hashchange", () => { if (session && !recovering) render(); });
+window.addEventListener("hashchange", () => { if (session && !recovering && loadedAt) render(); });
 })();
