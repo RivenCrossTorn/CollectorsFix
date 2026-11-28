@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Atlas · Bella &amp; Riven Ventures</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Hanken+Grotesk:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: modern cartographer — ink-blue sea, brass instruments, contour lines; one hero figure, then calm cards */
+:root{
+  --ink:#0e1419; --deep:#121a20; --card:#172128; --card2:#1c2830; --line:#26343e; --contour:rgba(201,162,74,.07);
+  --paper:#ece6d8; --muted:#8e9a9a; --brass:#c9a24a; --brass2:#e2c27a; --sea:#5bbfae; --coral:#e2836a;
+  --f-title:"Fraunces",Georgia,"Times New Roman",serif;
+  --f-body:"Hanken Grotesk",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --f-num:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--ink);color:var(--paper);font:15px/1.55 var(--f-body);min-height:100vh;position:relative;overflow-x:hidden}
+#topo{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;opacity:.9}
+.wrap{position:relative;z-index:1;max-width:1100px;margin:0 auto;padding-block:28px 64px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:grid;gap:22px}
+
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px}
+.brand{display:flex;align-items:center;gap:14px}
+.brand svg{width:46px;height:46px;flex:none}
+.brand h1{margin:0;font:600 34px/1 var(--f-title);letter-spacing:.01em;font-variation-settings:"opsz" 144}
+.brand p{margin:4px 0 0;font:500 11px var(--f-body);letter-spacing:.28em;text-transform:uppercase;color:var(--brass)}
+.live{display:flex;align-items:center;gap:8px;font:12px var(--f-num);color:var(--muted);background:rgba(23,33,40,.75);border:1px solid var(--line);padding:7px 12px;border-radius:999px;backdrop-filter:blur(6px)}
+.live i{width:8px;height:8px;border-radius:50%;background:var(--sea);box-shadow:0 0 0 0 rgba(91,191,174,.6);animation:ping 2.4s infinite}
+@keyframes ping{0%{box-shadow:0 0 0 0 rgba(91,191,174,.55)}70%{box-shadow:0 0 0 8px rgba(91,191,174,0)}100%{box-shadow:0 0 0 0 rgba(91,191,174,0)}}
+@media (prefers-reduced-motion:reduce){.live i{animation:none}}
+
+nav{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+nav a{color:var(--muted);text-decoration:none;font-weight:500;padding:10px 14px;border-bottom:2px solid transparent;margin-bottom:-1px}
+nav a:hover{color:var(--paper)}
+nav a[aria-current]{color:var(--paper);border-color:var(--brass)}
+
+.sample{justify-self:start;font:500 11px var(--f-num);letter-spacing:.12em;text-transform:uppercase;color:var(--ink);background:var(--brass);padding:3px 8px;border-radius:3px}
+
+.card{background:linear-gradient(180deg,rgba(28,40,48,.92),rgba(23,33,40,.92));border:1px solid var(--line);border-radius:14px;padding:20px 22px;backdrop-filter:blur(4px)}
+.label{font:500 11px var(--f-body);letter-spacing:.2em;text-transform:uppercase;color:var(--muted)}
+.num{font-family:var(--f-num);font-variant-numeric:tabular-nums;font-weight:500}
+
+.hero{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:24px;align-items:center;padding:26px 28px}
+.hero .big{font:500 clamp(36px,6vw,58px)/1.05 var(--f-num);letter-spacing:-.02em;margin:8px 0 6px}
+.hero .delta{font:14px var(--f-num);color:var(--sea)}
+.split{display:grid;gap:12px}
+.split .row{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center}
+.dot{width:10px;height:10px;border-radius:50%}
+.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;display:flex}
+.bar b{display:block;height:100%}
+.split .who{font-size:13px;color:var(--muted)}
+
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:16px}
+.stat .num{font-size:26px;margin-top:6px;display:block}
+.stat small{display:block;color:var(--muted);font-size:13px;margin-top:2px}
+.in{color:var(--sea)} .out{color:var(--coral)}
+
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:16px;align-items:start}
+.goal .ringwrap{display:flex;gap:18px;align-items:center;margin-top:12px}
+.goal svg{width:96px;height:96px;flex:none}
+.goal .num{font-size:22px}
+.goal p{margin:4px 0 0;color:var(--muted);font-size:13px}
+.owed{margin-top:16px;padding-top:14px;border-top:1px dashed var(--line);display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+.owed .num{font-size:20px;color:var(--coral)}
+.owed a{color:var(--brass2);font-size:13px}
+
+.feed h3,.goal h3{margin:0;font:600 20px var(--f-title)}
+.head{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.head a{color:var(--brass2);font-size:13px;text-decoration:none}
+.list{display:grid;margin-top:10px}
+.item{display:grid;grid-template-columns:30px minmax(0,1fr) auto;gap:12px;align-items:center;padding:11px 0;border-bottom:1px solid var(--line)}
+.item:last-child{border-bottom:0}
+.ic{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-size:14px}
+.item.in .ic{background:rgba(91,191,174,.12);color:var(--sea)}
+.item.out .ic{background:rgba(226,131,106,.12);color:var(--coral)}
+.item b{font-weight:500;color:var(--paper);display:block;overflow-wrap:anywhere}
+.item span.meta{font-size:12.5px;color:var(--muted)}
+.item .amt{font-family:var(--f-num);font-variant-numeric:tabular-nums}
+
+footer{color:var(--muted);font-size:12.5px;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+footer .coord{font-family:var(--f-num)}
+
+@media (max-width:760px){.hero,.two{grid-template-columns:1fr}.brand h1{font-size:28px}}
+</style>
+</head>
+<body>
+<canvas id="topo" aria-hidden="true"></canvas>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 48 48" aria-hidden="true">
+        <circle cx="24" cy="24" r="21" fill="none" stroke="#c9a24a" stroke-width="1.2" opacity=".55"/>
+        <circle cx="24" cy="24" r="15" fill="none" stroke="#c9a24a" stroke-width=".8" opacity=".35"/>
+        <path d="M24 4 L27 24 L24 44 L21 24 Z" fill="#c9a24a"/>
+        <path d="M4 24 L24 21 L44 24 L24 27 Z" fill="#e2c27a" opacity=".55"/>
+        <path d="M24 4 L27 24 L24 24 Z" fill="#e2c27a"/>
+        <circle cx="24" cy="24" r="2.2" fill="#0e1419" stroke="#e2c27a" stroke-width="1"/>
+      </svg>
+      <div><h1>Atlas</h1><p>Bella &amp; Riven Ventures</p></div>
+    </div>
+    <div class="live" title="Updates on its own, no Sync button"><i></i>Live · updated 2 min ago</div>
+  </header>
+
+  <nav aria-label="Sections">
+    <a href="#" aria-current="page">Overview</a><a href="#">Money</a><a href="#">Stock</a><a href="#">Suppliers</a><a href="#">Goals</a><a href="#">Settings</a>
+  </nav>
+
+  <span class="sample">Preview · example numbers</span>
+
+  <section class="card hero">
+    <div>
+      <div class="label">Total money · wallets + stocks</div>
+      <div class="big num">$214,860,512</div>
+      <div class="delta">▲ $8,412,300 today</div>
+    </div>
+    <div class="split">
+      <div class="row"><span class="dot" style="background:var(--brass)"></span><span class="who">Stocks</span><span class="num">$168.4M</span></div>
+      <div class="row"><span class="dot" style="background:var(--sea)"></span><span class="who">Wallets</span><span class="num">$46.5M</span></div>
+      <div class="bar" aria-hidden="true"><b style="width:78%;background:var(--brass)"></b><b style="width:22%;background:var(--sea)"></b></div>
+      <div class="row"><span></span><span class="who">Bella $121.2M · Riven $93.7M</span><span></span></div>
+    </div>
+  </section>
+
+  <div class="grid">
+    <div class="card stat"><div class="label">Money in today</div><span class="num in">+$11,284,060</span><small>42 sales · 3 transfers</small></div>
+    <div class="card stat"><div class="label">Money out today</div><span class="num out">−$2,871,760</span><small>18 purchases · 1 rehab</small></div>
+    <div class="card stat"><div class="label">Net today</div><span class="num">$8,412,300</span><small>after fees and muggings</small></div>
+  </div>
+
+  <div class="two">
+    <section class="card goal">
+      <h3>Next rent</h3>
+      <div class="ringwrap">
+        <svg viewBox="0 0 100 100" role="img" aria-label="Rent 100% covered">
+          <circle cx="50" cy="50" r="42" fill="none" stroke="#26343e" stroke-width="8"/>
+          <circle cx="50" cy="50" r="42" fill="none" stroke="#5bbfae" stroke-width="8" stroke-linecap="round" stroke-dasharray="263.9" stroke-dashoffset="0" transform="rotate(-90 50 50)"/>
+          <text x="50" y="55" text-anchor="middle" fill="#ece6d8" font-family="IBM Plex Mono,monospace" font-size="17">100%</text>
+        </svg>
+        <div><div class="num">$12,000,000</div><p>Due in 1 d 14 h · covered</p></div>
+      </div>
+      <div class="owed"><div><div class="label">Owed to suppliers</div><div class="num">$2,538,000</div></div><a href="#">3 payouts →</a></div>
+    </section>
+
+    <section class="card feed">
+      <div class="head"><h3>Latest activity</h3><a href="#">Full statement →</a></div>
+      <div class="list">
+        <div class="item in"><span class="ic">↑</span><div><b>Sold 12× Lion Plushie</b><span class="meta">Bazaar · BellaTricks · 15:42</span></div><span class="amt in">+$714,936</span></div>
+        <div class="item out"><span class="ic">↓</span><div><b>Bought 18× Tribulus Omanense</b><span class="meta">Shop abroad · RivenCross · 15:10</span></div><span class="amt out">−$108,000</span></div>
+        <div class="item in"><span class="ic">↑</span><div><b>Missions complete</b><span class="meta">Missions · RivenCross · 14:55</span></div><span class="amt in">+$5,800,000</span></div>
+        <div class="item out"><span class="ic">↓</span><div><b>Rehab</b><span class="meta">Travel · RivenCross · 13:20</span></div><span class="amt out">−$750,000</span></div>
+        <div class="item in"><span class="ic">↑</span><div><b>Sold 4× Xanax</b><span class="meta">Item Market · BellaTricks · 12:02</span></div><span class="amt in">+$3,145,064</span></div>
+      </div>
+    </section>
+  </div>
+
+  <footer><span>Atlas keeps itself up to date from both Torn accounts.</span><span class="coord">TCT 14:56 · 2 accounts linked</span></footer>
+</div>
+<script>
+// Contour lines: a few hundred points of smooth noise traced as iso-lines, drawn once.
+(() => {
+  const c = document.getElementById("topo"), x = c.getContext("2d");
+  function draw() {
+    const w = c.width = innerWidth * devicePixelRatio, h = c.height = innerHeight * devicePixelRatio;
+    x.clearRect(0, 0, w, h);
+    const s = 18 * devicePixelRatio, cols = Math.ceil(w / s) + 1, rows = Math.ceil(h / s) + 1;
+    const f = (i, j) => Math.sin(i * .11) * Math.cos(j * .09) + Math.sin((i + j) * .05) * .8 + Math.cos(i * .031 - j * .047) * .9;
+    const g = []; for (let j = 0; j < rows; j++) { g.push([]); for (let i = 0; i < cols; i++) g[j].push(f(i, j)); }
+    x.lineWidth = 1 * devicePixelRatio;
+    for (let lv = -2.4; lv <= 2.4; lv += .3) {
+      x.strokeStyle = Math.abs(lv % 1.2) < .01 ? "rgba(201,162,74,.12)" : "rgba(201,162,74,.055)";
+      x.beginPath();
+      for (let j = 0; j < rows - 1; j++) for (let i = 0; i < cols - 1; i++) {
+        const a = g[j][i], b = g[j][i + 1], cc = g[j + 1][i + 1], d = g[j + 1][i];
+        const pts = [];
+        const e = (p, q, P, Q) => { if ((p - lv) * (q - lv) < 0) { const t = (lv - p) / (q - p); pts.push([P[0] + (Q[0] - P[0]) * t, P[1] + (Q[1] - P[1]) * t]); } };
+        const A = [i * s, j * s], B = [(i + 1) * s, j * s], C = [(i + 1) * s, (j + 1) * s], D = [i * s, (j + 1) * s];
+        e(a, b, A, B); e(b, cc, B, C); e(cc, d, C, D); e(d, a, D, A);
+        if (pts.length >= 2) { x.moveTo(pts[0][0], pts[0][1]); x.lineTo(pts[1][0], pts[1][1]); }
+        if (pts.length === 4) { x.moveTo(pts[2][0], pts[2][1]); x.lineTo(pts[3][0], pts[3][1]); }
+      }
+      x.stroke();
+    }
+  }
+  draw(); let t; addEventListener("resize", () => { clearTimeout(t); t = setTimeout(draw, 150); });
+})();
+</script>
+</body>
+</html>
