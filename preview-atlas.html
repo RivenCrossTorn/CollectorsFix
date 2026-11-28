@@ -48,11 +48,12 @@ aside{position:fixed;z-index:3;top:0;bottom:0;left:0;width:var(--sidew);backgrou
 .brand svg{width:40px;height:40px;flex:none}
 .brand h1{margin:0;font:600 28px/1 var(--f-title);font-variation-settings:"opsz" 144}
 .brand p{margin:5px 0 0;font:600 9.5px var(--f-body);letter-spacing:.24em;text-transform:uppercase;color:var(--accent)}
-nav{display:grid;gap:2px}
-nav a{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:9px;color:var(--muted);text-decoration:none;font-weight:500}
+nav{display:grid;gap:1px}
+nav a{display:flex;align-items:center;gap:12px;padding:8.5px 12px;border-radius:9px;color:var(--muted);text-decoration:none;font-weight:500}
 nav a svg{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 nav a:hover{color:var(--text);background:color-mix(in srgb,var(--text) 5%,transparent)}
 nav a[aria-current]{color:var(--text);background:color-mix(in srgb,var(--accent) 14%,transparent);box-shadow:inset 2px 0 0 var(--accent)}
+nav a .tag{margin-left:auto;font:500 10px var(--f-num);letter-spacing:.06em;text-transform:uppercase;color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 45%,transparent);border-radius:9px;padding:0 6px}
 nav a .count{margin-left:auto;font:500 11px var(--f-num);background:var(--out);color:var(--bg);border-radius:9px;padding:1px 7px}
 .sidefoot{margin-top:auto;display:grid;gap:12px;padding:0 6px}
 .live{display:flex;align-items:center;gap:8px;font:12px var(--f-num);color:var(--muted)}
@@ -155,9 +156,13 @@ a.more{color:var(--accent);font-size:13px;text-decoration:none}
   <nav aria-label="Sections">
     <a href="#" aria-current="page"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg>Overview</a>
     <a href="#"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg>Money</a>
-    <a href="#"><svg viewBox="0 0 24 24"><path d="M4 8l8-4 8 4-8 4z"/><path d="M4 8v8l8 4 8-4V8"/><path d="M12 12v8"/></svg>Stock</a>
+    <a href="#"><svg viewBox="0 0 24 24"><path d="M3 10l9-6 9 6"/><path d="M5 10v9h14v-9"/><path d="M9 19v-5h6v5"/></svg>Bazaar</a>
+    <a href="#"><svg viewBox="0 0 24 24"><path d="M3 5h18l-2 9H6z"/><path d="M6 14l-1 4h14"/><circle cx="8" cy="20.5" r="1"/><circle cx="17" cy="20.5" r="1"/></svg>Item Market</a>
+    <a href="#"><svg viewBox="0 0 24 24"><path d="M4 8l8-4 8 4-8 4z"/><path d="M4 8v8l8 4 8-4V8"/><path d="M12 12v8"/></svg>Stock<span class="tag">goals</span></a>
+    <a href="#"><svg viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="13" rx="2"/><path d="M9 7V5h6v2"/><path d="M4 12h16"/></svg>Inventory</a>
+    <a href="#"><svg viewBox="0 0 24 24"><path d="M2.5 13.5l19-7-5 15-4-6z"/><path d="M12.5 15.5l9-9"/></svg>Flights</a>
     <a href="#"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/><path d="M16 5.5a3 3 0 010 5.6M17.5 14.5c1.6.7 2.6 2.2 3 4.5"/></svg>Suppliers<span class="count">3</span></a>
-    <a href="#"><svg viewBox="0 0 24 24"><path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/></svg>Goals</a>
+    <a href="#"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/><path d="M10 20v-6h4v6"/></svg>Rent</a>
     <a href="#"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></svg>Settings</a>
   </nav>
   <div class="sidefoot">
