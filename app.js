@@ -83,6 +83,11 @@ async function logTypes() {
   return ids;
 }
 
+// v2 /user/inventory answers { inventory: { items: [...], timestamp } }; older shapes kept just in case.
+function invItems(j) {
+  const v = j?.inventory?.items ?? j?.items ?? j?.inventory;
+  return Array.isArray(v) ? v : v && typeof v === "object" ? Object.values(v) : [];
+}
 function itemsOf(d) {
   let it = Array.isArray(d.items) ? d.items : (d.item != null ? [{ id: d.item, qty: d.quantity ?? d.qty ?? 1 }] : []);
   return it.map(i => ({ id: +(i.id ?? i.item), qty: Number(i.qty ?? i.quantity ?? i.amount ?? 1) }));
@@ -266,7 +271,7 @@ async function sync(statusEl, opts = {}) {
   for (const cat of cats) {
     try {
       const inv = await torn("/v2/user/inventory", { cat });
-      for (const it of (inv.items || inv.inventory || [])) if (relevant.has(+it.id)) add(it.id, it.name, "inv_qty", it.amount ?? it.quantity);
+      for (const it of invItems(inv)) if (relevant.has(+it.id)) add(it.id, it.name, "inv_qty", it.amount ?? it.quantity);
     } catch (e) { console.warn("inventory", cat, e); }
   }
   await sb.from("stock").delete().eq("account_id", me);
@@ -296,22 +301,24 @@ async function sync(statusEl, opts = {}) {
   } catch (e) { warnings.push("display case: " + e.message); }
   const invKey = "atlas_inv_ts_" + me;
   if (opts.inventory || nowTs() - (+LS.get(invKey) || 0) > 600) {
-    const inv = new Map(); let ok = false, blocked = "";
+    const inv = new Map(), failed = []; let ok = false, blocked = "";
     const cats = [...new Set(Object.values(names).map(n => n.type).filter(Boolean))].sort();
     for (const cat of cats) {
       try {
         const j = await torn("/v2/user/inventory", { cat });
         ok = true;
-        for (const it of (j.items || j.inventory || [])) {
+        for (const it of invItems(j)) {
           if (it.equipped === true || it.equipped === 1 || (typeof it.equipped === "string" && it.equipped !== "0" && it.equipped !== "")) continue; // worn gear
           if (it.faction_owned === true) continue; // borrowed from the faction armory
           const id = +it.id; if (!id) continue;
           const cur = inv.get(id) || { account_id: me, place: "inv", item_id: id, item_name: it.name || names[id]?.name, item_type: cat, qty: 0 };
           cur.qty += Number(it.amount ?? it.quantity ?? 1); inv.set(id, cur);
         }
-      } catch (e) { if (/ 16 /.test(e.message) || /error 16/.test(e.message)) { blocked = e.message; break; } }
+      } catch (e) { if (/ 16 /.test(e.message) || /error 16/.test(e.message)) { blocked = e.message; break; } failed.push(cat); }
     }
     if (blocked) warnings.push("inventory: " + blocked);
+    else if (!ok) warnings.push("inventory: Torn didn't answer for any item category");
+    else if (failed.length) console.warn("inventory categories Torn refused:", failed.join(", "));
     else if (ok) { hold.push(...inv.values()); placesDone.push("inv"); LS.set(invKey, String(nowTs())); }
   }
   if (placesDone.length) {
