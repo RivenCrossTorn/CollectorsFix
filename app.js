@@ -314,12 +314,19 @@ async function sync(statusEl, opts = {}) {
           const cur = inv.get(id) || { account_id: me, place: "inv", item_id: id, item_name: it.name || names[id]?.name, item_type: cat, qty: 0 };
           cur.qty += Number(it.amount ?? it.quantity ?? 1); inv.set(id, cur);
         }
-      } catch (e) { if (/ 16 /.test(e.message) || /error 16/.test(e.message)) { blocked = e.message; break; } failed.push(cat); }
+      } catch (e) { if (/ 16 /.test(e.message)) { blocked = e.message; break; } failed.push(`${cat}: ${e.message}`); }
+    }
+    if (!ok && !blocked) { // no category worked: try once without one
+      try { const j = await torn("/v2/user/inventory"); ok = true;
+        for (const it of invItems(j)) { if (it.equipped === true || it.faction_owned === true) continue; const id = +it.id; if (!id) continue;
+          const cur = inv.get(id) || { account_id: me, place: "inv", item_id: id, item_name: it.name || names[id]?.name, item_type: names[id]?.type || "Other", qty: 0 };
+          cur.qty += Number(it.amount ?? 1); inv.set(id, cur); }
+      } catch (e) { failed.push("all: " + e.message); }
     }
     if (blocked) warnings.push("inventory: " + blocked);
-    else if (!ok) warnings.push("inventory: Torn didn't answer for any item category");
-    else if (failed.length) console.warn("inventory categories Torn refused:", failed.join(", "));
-    else if (ok) { hold.push(...inv.values()); placesDone.push("inv"); LS.set(invKey, String(nowTs())); }
+    else if (!ok) warnings.push("inventory: Torn refused every category · " + (failed[0] || (cats.length ? "" : "item list is empty")));
+    LS.set("atlas_inv_status_" + me, JSON.stringify({ ts: nowTs(), ok, count: inv.size, cats: cats.length, error: blocked || (!ok ? failed[0] || "no categories" : ""), refused: failed.slice(0, 3) }));
+    if (!blocked && ok) { hold.push(...inv.values()); placesDone.push("inv"); LS.set(invKey, String(nowTs())); }
   }
   if (placesDone.length) {
     const { error: dErr } = await sb.from("holdings").delete().eq("account_id", me).in("place", placesDone);
@@ -1046,12 +1053,15 @@ function viewInventory() {
   const list = all.filter(h => !q || String(h.item_name).toLowerCase().includes(q) || String(h.item_type).toLowerCase().includes(q));
   const groups = new Map(); for (const h of list) { const k = h.item_type || "Other"; (groups.get(k) || groups.set(k, []).get(k)).push(h); }
   const updated = all.length ? Math.max(...all.map(h => new Date(h.updated_at).getTime())) : 0;
+  let st = null; try { st = JSON.parse(LS.get("atlas_inv_status_" + invTab) || "null"); } catch {}
+  const mineTab = +meProfile()?.torn_id === invTab;
+  const diag = (mineTab && lastSyncNote?.warnings?.length ? `<p class="meta out">Sync notes: ${esc(lastSyncNote.warnings.join(" | "))}</p>` : "") + (mineTab && st ? `<p class="meta">Last read on this device ${ago(st.ts)}: ${st.ok ? `${st.count} kinds of items from ${st.cats} categories` : `<span class="out">failed · ${esc(st.error)}</span>`}${st.ok && st.refused?.length ? ` · refused: ${esc(st.refused.join(" | "))}` : ""}</p>` : "");
   shell("Each account's inventory, readable from anywhere. Worn gear is left out.", `
     <div class="toolbar">
       <div class="seg tabs" role="tablist">${ps.map(p => `<button type="button" role="tab" data-inv="${p.torn_id}" aria-selected="${+p.torn_id === invTab}" aria-pressed="${+p.torn_id === invTab}">${esc(p.torn_name)}</button>`).join("")}</div>
       <input id="invQ" type="search" placeholder="Search items" value="${esc(invSearch)}" aria-label="Search items">
       <span class="meta">${updated ? `updated ${ago(updated / 1000)}` : "not read yet"} · refreshes every 10 min</span>
-    </div>
+    </div>${diag}
     ${groups.size ? [...groups].sort((a, b) => a[0].localeCompare(b[0])).map(([type, items]) => `<section class="card">
       <div class="head"><h3>${esc(type)}</h3><span class="meta">${num(items.reduce((a, h) => a + h.qty, 0))}</span></div>
       <div class="tiles">${items.sort((a, b) => a.item_name.localeCompare(b.item_name)).map(h => `<div class="tile">${thumb(h.item_id, "", "lg")}<b>${esc(h.item_name)}</b><span class="qty">× ${num(h.qty)}</span></div>`).join("")}</div></section>`).join("")
